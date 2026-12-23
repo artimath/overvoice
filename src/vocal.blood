@@ -1,0 +1,164 @@
+namespace overvoice
+
+// Offline, mono, 48 kHz. Each 5 ms row holds the measured fundamental,
+// periodicity, input energy and the nearest glottal epoch estimate.
+@export("ov_pitch")
+pub fn ov_pitch(x:[f32],mut rows:[f32]) -> i32 {
+    pitch(x,mut rows)
+}
+
+pub fn pitch(x:[f32],mut rows:[f32]) -> i32 {
+    let n=x.len()
+    let frames=(n+239)/240
+    if n<1920 || n>1440000 || rows.len()<frames*4 {return -1}
+    let previous:f32=0.0
+    for i in 0..frames {
+        let center=std.num.clamp(i*240,960,n-960)
+        let energy:f32=0.0
+        for k in center-240..center+240 {energy+=x[k]*x[k]}
+        let rms=(energy/480.0).sqrt()
+        let base=4*i
+        rows[base]=0.0;rows[base+1]=0.0;rows[base+2]=rms;rows[base+3]=(i*240).to_f32()
+        if rms<0.0015 {previous=0.0;continue}
+        let errors:[f32;187]=[1.0;187]
+        let sum:f32=0.0
+        let best=22u64
+        for lag in 1..187u64 {
+            let delta:f32=0.0
+            let a=center-580-lag*2
+            for k in 0..290u64 {
+                let d=x[a+4*k]-x[a+4*k+4*lag]
+                delta+=d*d
+            }
+            sum+=delta
+            errors[lag]=delta*lag.to_f32()/(sum+0.00000001)
+            if lag>22 && errors[lag]<errors[best] {best=lag}
+            if lag>23 && errors[lag-1]<0.16 && errors[lag]>errors[lag-1] {
+                best=lag-1; break
+            }
+        }
+        if best<23 || best>=186 || errors[best]>0.55 {previous=0.0;continue}
+        let left=errors[best-1]
+        let mid=errors[best]
+        let right=errors[best+1]
+        let frac=0.5*bipolar((left-right)/(left+right-2.0*mid+0.000001))
+        let period=4.0*(best.to_f32()+frac)
+        rows[base]=48000.0/period
+        rows[base+1]=1.0-mid
+        let t=(240*i).to_f32()
+        let guess=t
+        let width=period*0.5
+        if previous>0.0 {
+            guess=previous+((t-previous)/period+0.5).floor()*period
+            width=period*0.13
+        }
+        let from=idx(guess-width,n-1)
+        let to=idx(guess+width,n-1)
+        let peak:f32=-20.0
+        let mark=from
+        for k in from..to+1 {
+            let y=x[k].abs()-rms*0.65*((k.to_f32()-guess)/width).abs()
+            if y>peak {peak=y;mark=k}
+        }
+        previous=mark.to_f32()
+        rows[base+3]=previous
+    }
+    0
+}
+
+// Pitch-synchronous overlap-add keeps the time scale independent of the
+// frequency of the output pulses. Aperiodic consonants use a separate grain
+// clock, preserving their spectrum even when the vowels move an octave.
+@export("ov_tune")
+pub fn ov_tune(x:[f32],rows:[f32],target:[f32],mut out:[f32],mut weight:[f32],amount:f32) -> i32 {
+    tune(x,rows,target,mut out,mut weight,amount)
+}
+
+pub fn tune(x:[f32],rows:[f32],target:[f32],mut out:[f32],mut weight:[f32],amount:f32) -> i32 {
+    let frames=(x.len()+239)/240
+    if x.len()<1920 || x.len()>1440000 || rows.len()<frames*4 || target.len()<frames ||
+        out.len()==0 || out.len()>1440000 || weight.len()<out.len() {return -1}
+    for k in 0..out.len() {out[k]=0.0;weight[k]=0.0}
+    let cursor:f32=0.0
+    let stretch=x.len().to_f32()/out.len().to_f32()
+    while cursor<out.len().to_f32() {
+        let pos=cursor*stretch
+        let r=idx(pos/240.0+0.5,frames-1)
+        let hz=rows[r*4]
+        let conf=clip((rows[r*4+1]-0.46)*3.4)
+        let source=pos
+        let hop:f32=240.0
+        let radius:f32=480.0
+        let speed:f32=1.0
+        if hz>=60.0 && hz<=560.0 && target[r]>=55.0 && conf>0.03 {
+            let period=48000.0/hz
+            let mark=rows[4*r+3]
+            source=mark+((pos-mark)/period+0.5).floor()*period
+            hop=48000.0/mix(hz,audio.clamp_f32(target[r],55.0,1100.0),clip(amount)*conf)
+            radius=if hop>period {hop} else {period}
+            // Sparse output pulses need a wider grain. Cover it with one
+            // input period on either side to avoid doubling the pitch.
+            if hop>period {speed=period/hop}
+        }
+        let low=idx(cursor-radius,out.len()-1)
+        let high=idx(cursor+radius,out.len()-1)
+        for k in low..high+1 {
+            let delta=k.to_f32()-cursor
+            let t=source+delta*speed
+            if t<0.0 || t>=x.len().to_f32()-1.0 {continue}
+            let a=t.floor().to_u64()
+            let w=0.5+0.5*sine(0.25+0.5*delta/radius)
+            out[k]+=mix(x[a],x[a+1],t-t.floor())*w
+            weight[k]+=w
+        }
+        cursor+=hop
+    }
+    let blend:f32=0.0
+    for k in 0..out.len() {
+        let edge=clip(k.to_f32()/96.0)*clip((out.len()-1-k).to_f32()/96.0)
+        let wet=if weight[k]>0.005 {out[k]/weight[k]} else {0.0}
+        if out.len()==x.len() {
+            let row=k/240
+            let v=if target[row]>0.0 && amount>0.0 {clip((rows[row*4+1]-0.50)*4.0)} else {0.0}
+            blend=mix(blend,v,if v>blend {0.0045} else {0.014})
+            out[k]=edge*mix(x[k],wet,blend)
+        } else {out[k]=edge*wet}
+    }
+    0
+}
+
+// Streaming stereo vocal strip. The first 12 cells hold filter and meter
+// history. The rest is a cross-fed, damped eighth-note delay with two
+// diffusion taps. The loop's absolute feedback gain stays below one.
+@export("ov_vocal_bus")
+pub fn ov_vocal_bus(mut pcm:[f32],mut mem:[f32],frame:u64,bpm:f32,send:f32) -> i32 {
+    vocal_bus(mut pcm,mut mem,frame,bpm,send)
+}
+
+pub fn vocal_bus(mut pcm:[f32],mut mem:[f32],frame:u64,bpm:f32,send:f32) -> i32 {
+    if bpm<40.0 || bpm>240.0 || mem.len()<262156 {return -1}
+    let d=idx(48000.0*45.0/bpm,120000)
+    for i in 0..pcm.len()/2 {
+        let head=(frame+i)%131072
+        let tap=(head+131072-d)%131072
+        let a=mem[12+tap*2]
+        let b=mem[13+tap*2]
+        let peak=pcm[i*2].abs()+pcm[i*2+1].abs()
+        mem[6]=mix(mem[6],peak,if peak>mem[6] {0.012} else {0.00022})
+        let gain=if mem[6]>0.49 {(0.49/mem[6]).sqrt()} else {1.0}
+        for k in 0..2u64 {
+            let x=pcm[i*2+k]
+            mem[k]=mix(mem[k],x,0.012)
+            let body=x-mem[k]
+            mem[k+2]=mix(mem[k+2],body,0.35)
+            let dry=sat((body+(body-mem[k+2])*0.34)*gain*1.3)
+            let echo=if k==0 {b} else {a}
+            let early=mem[12+k+2*((head+131072-1421-k*638)%131072)]
+            let late=mem[12+k+2*((head+131072-3917-k*1271)%131072)]
+            mem[4+k]=mix(mem[4+k],echo,0.29)
+            mem[12+k+2*head]=dry+0.31*mem[4+k]+0.21*early-0.14*late
+            pcm[i*2+k]=dry+clip(send)*(0.56*echo+0.29*early+0.18*late)
+        }
+    }
+    0
+}

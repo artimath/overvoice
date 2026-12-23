@@ -1,0 +1,151 @@
+namespace studio
+
+@derive(std.Json)
+struct Request {jsonrpc:str, @std.Json(raw:true) id:str="", method:str, params:Call=Call {}}
+@derive(std.Json)
+struct Call {name:str="", @std.Json(raw:true) arguments:str="{}"}
+@derive(std.Json)
+struct Gain {lane:str,db:f32}
+@derive(std.Json)
+struct Input {groove:Groove = .Surge,bars:u64=76,song:str="",bar:u64=1,count:u64=4,solo:str="",gains:Vec<Gain> = [], chart:Option<Chart>,stack:Option<Stack>,finish:Option<Finish>,bpm:f64=128.0,swing:f64=0.105}
+@derive(std.Json)
+struct Reply {jsonrpc:str="2.0", @std.Json(raw:true) id:str, @std.Json(raw:true) result:str}
+@derive(std.Json)
+struct Problem {jsonrpc:str="2.0", @std.Json(raw:true) id:str, error:Reason}
+@derive(std.Json)
+struct Reason {code:i64,message:str}
+@derive(std.Json)
+struct Content { @std.Json(rename:"type") kind:str="text", text:str}
+@derive(std.Json)
+struct Answer {isError:bool,content:Vec<Content>}
+const TOOLS:str=r#"{"tools":[{"name":"songs","description":"List Studio sessions.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},{"name":"mixer","description":"Read lanes, gain rides, automation, tempo and cues.","inputSchema":{"type":"object","properties":{"song":{"type":"string"}},"required":["song"],"additionalProperties":false}},{"name":"notes","description":"Inspect a bar range of a song. First bar is 1. Positions and lengths use quarter beats.","inputSchema":{"type":"object","properties":{"song":{"type":"string"},"bar":{"type":"integer","minimum":1},"count":{"type":"integer","minimum":1,"maximum":16}},"required":["song"],"additionalProperties":false}},{"name":"print_mix","description":"Export a fresh WAV from a Studio song. Apply optional gain offsets in dB by lane name without modifying the session. The blank solo value plays the full mix.","inputSchema":{"type":"object","properties":{"song":{"type":"string"},"solo":{"type":"string"},"gains":{"type":"array","items":{"type":"object","properties":{"lane":{"type":"string"},"db":{"type":"number"}},"required":["lane","db"],"additionalProperties":false}},"finish":{"type":"object","additionalProperties":false,"properties":{"warmth":{"type":"number","minimum":0,"maximum":1},"grit":{"type":"number","minimum":0,"maximum":1},"low_mid":{"type":"number","minimum":-4,"maximum":4},"presence":{"type":"number","minimum":-4,"maximum":4},"deharsh":{"type":"number","minimum":0,"maximum":1}}}},"required":["song"],"additionalProperties":false}},{"name":"write_song","description":"Create a new session using the Blood house band. Pass a custom chart or use the template. Nine lanes in order are Grand, Hammer, Silk, Signal, Bass, Kick, Backbeat, Hats, Air. Synth instruments in order are Felt, Tines, two of Mist/Opal/Reed, Sub, Kick, Crack, Alloy, Wash. The sampled alternatives for Felt, Crack, Alloy and Wash are Grand, Snare, Hats and Ride. Notes use at, length in beats, key as MIDI, velocity from 0 to 1 and pan from -1 to 1. The template is entirely synthesized. Pass stack and finish objects to synthesize four extra unison tracks and enable oversampled tape and dynamic EQ. Empty objects select default patches.","inputSchema":{"type":"object","properties":{"song":{"type":"string"},"groove":{"enum":["House","Broken","Half","Surge"]},"bars":{"type":"integer","description":"1-16 for a study or 76 for a full track"},"bpm":{"type":"number"},"swing":{"type":"number"},"chart":{"type":"object","properties":{"bpm":{"type":"number"},"bars":{"type":"integer"},"swing":{"type":"number"},"tracks":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"instrument":{"enum":["Felt","Grand","Tines","Mist","Opal","Reed","Sub","Kick","Snare","Crack","Hats","Alloy","Ride","Wash"]},"notes":{"type":"array","items":{"type":"object","properties":{"at":{"type":"number"},"length":{"type":"number"},"key":{"type":"integer"},"velocity":{"type":"number"},"pan":{"type":"number"}},"required":["at","key","length","velocity"]}}},"required":["name","instrument","notes"]}}},"required":["bpm","bars","swing","tracks"]},"stack":{"type":"object","additionalProperties":false,"properties":{"spread":{"type":"number","minimum":0,"maximum":2},"width":{"type":"number","minimum":0,"maximum":1},"drive":{"type":"number","minimum":0.25,"maximum":3},"release":{"type":"number","minimum":0.02,"maximum":0.5}}},"finish":{"type":"object","additionalProperties":false,"properties":{"warmth":{"type":"number","minimum":0,"maximum":1},"grit":{"type":"number","minimum":0,"maximum":1},"low_mid":{"type":"number","minimum":-4,"maximum":4},"presence":{"type":"number","minimum":-4,"maximum":4},"deharsh":{"type":"number","minimum":0,"maximum":1}}}},"required":["song"],"additionalProperties":false}}]}"#
+fn rpc_error(id:str,code:i64,detail:str) -> str {
+    std.json.encode(Problem {id:id.clone(),error:Reason {code,message:detail.clone()}})
+}
+fn reply(id:str,result:str) -> str {std.json.encode(Reply {id:id.clone(),result:result.clone()})}
+fn answer(id:str,failed:bool,body:str) -> str {reply(id,std.json.encode(Answer {isError:failed,content:[Content {text:body.clone()}]}))}
+fn start_song(root:str,name:str,chart:Chart,stack:Option<Stack>,finish:Option<Finish>) -> str needs {std.sys.Fs} fails {std.sys.IoError,audio.Error} {
+    validate_chart(chart)?
+    let parent="$root/Studio"
+    let out="$parent/$name"
+    let draft="$parent/.$name"
+    std.sys.Fs.make_dir_all(parent)?
+    if std.sys.Fs.exists(out)? {fail error("Choose a new title")}
+    std.sys.Fs.create_dir_mode(draft,448)?
+    let published=false
+    defer {if !published {let _=try std.sys.Fs.remove_tree(draft)}}
+    let levels:[f32;9]=[-2.8,-5.7,0.65,2.2,-4.5,-6.4,6.7,10.9,6.6]
+    for i in 0..9u64 {
+        match chart.tracks[i].instrument {
+            .Felt=>levels[i]= -4.0,.Crack=>levels[i]= -0.85,.Alloy=>levels[i]= -5.45,.Wash=>levels[i]= -12.5,
+            .Mist=>levels[i]= -4.8,.Opal | .Reed=>levels[i]=0.2,_=>{},
+        }
+    }
+    let session=Session {name:name.clone(),bpm:chart.bpm,lanes:[],cues:[],finish:finish.clone(),drive:6.2,ceiling: -2.45,width:1.17,bass: -0.4,air:1.4}
+    for i in 0..9u64 {
+        session.lanes.push(Lane {name:chart.tracks[i].name.clone(),file:"lane$i.wav",db:levels[i]})
+    }
+    for j in 0..(chart.bars+7)/8 {session.cues.push(Cue {name:"Bar ${j*8+1}",beat:j.to_f64()*32.0})}
+    std.sys.write_text("$draft/chart.json",std.json.encode(chart))?
+    if finish is .Some(strip) {check_finish(strip)?}
+    perform(draft,"$root/Bank",chart)?
+    stamp_parts(draft,mut session,chart,false)?
+    if stack is .Some(patch) {
+        bake_stack(draft,chart,patch)?
+        stamp_stack(draft,mut session,chart,patch)?
+        session.lanes[1].db= -8.6
+    }
+    std.sys.write_text("$draft/session.json",std.json.encode(session))?
+    std.sys.Fs.rename(draft,out)?
+    published=true
+    out
+}
+fn run_tool(root:str,op:str,input:Input) -> str needs {std.sys.Fs} fails {audio.Error,std.sys.IoError,std.Malformed} {
+    let parent="$root/Studio"
+    if op=="songs" {return std.json.encode(sessions(parent)?)}
+    let name=input.song
+    if name.is_empty() || name.len()>75 || name.starts_with(".") || name.contains("/") || name.contains("\u{0}") {fail error("Use a single visible song name")}
+    let dir="$parent/$name"
+    if op=="write_song" {
+        let chart=match input.chart {.Some(c)=>c.clone(),.None=>electronic(input.groove,input.bpm,input.swing,input.bars)?}
+        return start_song(root,name,chart,input.stack,input.finish)?
+    }
+    if !sessions(parent)?.contains(name) {fail error("No such song")}
+    let s=load(dir)?
+    if op=="mixer" {return std.json.encode(s)}
+    if op=="notes" {
+        if input.bar==0 || input.bar>152 || input.count==0 || input.count>16 {fail error("Invalid bar range")}
+        let chart=read<Chart>("$dir/chart.json")?
+        validate_chart(chart)?
+        let first=(input.bar-1).to_f64()*4.0
+        let page=Chart {bpm:chart.bpm,swing:chart.swing,bars:chart.bars,tracks:[]}
+        for lane in chart.tracks {
+            let copy=Part {name:lane.name.clone(),instrument:lane.instrument.clone()}
+            for e in lane.notes {if e.at>=first && e.at<first+input.count.to_f64()*4.0 {copy.notes.push(e)}}
+            page.tracks.push(move copy)
+        }
+        return std.json.encode(page)
+    }
+    if op!="print_mix" {fail error("Unknown tool")}
+    let solo=0u64
+    for i in 0..s.lanes.len() {if s.lanes[i].name==input.solo {solo=i+1}}
+    if solo==0 && !input.solo.is_empty() {fail error("Unknown solo lane")}
+    for gain in input.gains {
+        let found=false
+        for i in 0..s.lanes.len() {
+            if s.lanes[i].name==gain.lane {
+                let level=s.lanes[i].db+gain.db
+                if level < -96.0 || level>18.0 {fail error("Gain outside mixer range")}
+                s.lanes[i].db=level
+                found=true
+            }
+        }
+        if !found {fail error("No such lane")}
+    }
+    if input.finish is .Some(strip) {s.finish=.Some(strip.clone())}
+    let pcm=bounce(dir,s,solo)?
+    for i in 1..10000u64 {
+        let path="$dir/Print-$i.wav"
+        if !std.sys.Fs.exists(path)? {std.sys.Fs.write(path,pcm)?;return path}
+    }
+    fail error("No available print slot")
+}
+fn rpc(root:str,line:str) -> str needs {std.sys.Fs} {
+    let q=std.json.decode<Request>(line) catch {_=>return rpc_error("null", -32700,"Invalid request")}
+    let id=q.id
+    if id.is_empty() {return ""}
+    if q.jsonrpc!="2.0" || (!((try std.json.decode<str>(id)) is .Ok(_)) && !((try std.json.decode<i64>(id)) is .Ok(_))) {return rpc_error("null", -32600,"Invalid request")}
+    match q.method {
+        "initialize"=>reply(id,r#"{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"overvoice-studio","version":"0.1.0"}}"#),
+        "ping"=>reply(id,"{}"),
+        "tools/list"=>reply(id,TOOLS),
+        "tools/call"=>{
+            let input=std.json.decode<Input>(q.params.arguments) catch {e=>return rpc_error(id, -32602,e.format())}
+            try {answer(id,false,run_tool(root,q.params.name,input)?)} catch {
+                audio.Error {detail}=>answer(id,true,detail),
+                std.sys.IoError {kind,path}=>answer(id,true,"${std.text.show(kind)} $path"),
+                std.Malformed {..}=>answer(id,true,"Invalid session text"),
+            }
+        },
+        _=>rpc_error(id, -32601,"Unknown method"),
+    }
+}
+fn server(root:str) needs {std.sys.Stdio,std.sys.Fs} fails {std.sys.IoError} {
+    let b=std.bytes.Bytes.new()
+    let line=std.bytes.Bytes.new()
+    let overflow=false
+    loop {
+        b.clear()
+        if std.sys.Stdio.read_in(mut b)?==0 {break}
+        for k in b.view_of() {
+            if k==10 {
+                let result=if overflow {rpc_error("null", -32600,"Limit is 4 MiB")} else {
+                    match (try line.to_str()) {.Ok(text)=>rpc(root,text),.Err(_)=>rpc_error("null", -32700,"Expected UTF-8")}
+                }
+                if !result.is_empty() {std.sys.Stdio.write_out("$result\n")?}
+                line.clear()
+                overflow=false
+            } else if line.len()>=4194304 {overflow=true} else {line.push_byte(k)}
+        }
+    }
+}

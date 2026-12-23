@@ -1,0 +1,58 @@
+namespace studio
+
+@derive(std.Json)
+struct Hit {at:f64, pad:str, velocity:f32=1.0}
+@derive(std.Json)
+struct Kit {hits:Vec<Hit> = []}
+@derive(std.Json)
+struct Rhythm {bpm:f64,parts:Vec<Kit>}
+@derive(std.Json)
+struct Ride {beat:f64, db:f32}
+
+// Rebuild the upper kick from its MIDI attacks. A short octave layer translates
+// to smaller speakers without raising the fundamental of the sub lane.
+fn punch(dir:str) needs {std.sys.Fs} fails {audio.Error,std.sys.IoError,std.Malformed} {
+    let s=load(dir)?
+    let grid=read<Rhythm>("$dir/song.json")?
+    if grid.bpm!=s.bpm {fail error("Drum grid tempo differs from session")}
+    let n=track(dir,s.lanes[0].file)?.frames()
+    let out=audio.Buffer.silent(48000,n)
+    for kit in grid.parts {
+        for h in kit.hits {
+            if h.pad!="Kick" {continue}
+            if h.at<0.0 || h.velocity<0.0 || h.velocity>1.0 {fail error("Kick grid out of range")}
+            let pos=(h.at*2880000.0/s.bpm+0.5).to_u64()
+            if pos>=n {fail error("Kick outside arrangement")}
+            let cycles:f32=0.0
+            for i in 0..std.num.min(n-pos,12480u64) {
+                let t=i.to_f32()/48000.0
+                cycles+=(82.4+96.0*audio.fast_exp2(-119.0*t)+690.0*audio.fast_exp2(-640.0*t))/48000.0
+                let env=audio.fast_exp2(-21.0*t)*std.num.min(1.0f32,t*3500.0)
+                let y=audio.fast_sin01(cycles)+0.13*audio.fast_sin01(2.0*cycles)+0.08*audio.fast_sin01(4.0*cycles)
+                let sample=audio.tanh7(1.55*y)*env*h.velocity*0.77
+                out.samples[2*(i+pos)]=sample
+                out.samples[2*(i+pos)+1]=sample
+            }
+        }
+    }
+    std.sys.Fs.write_atomic("$dir/attack.wav",audio.encode_wav_i24(out)?.view_of())?
+}
+fn ride(mut output:[f32],source:[f32],lane:Lane,bpm:f64) fails {audio.Error} {
+    let prev=0u64
+    let gain=db(lane.db)
+    for step in lane.ride {
+        if step.beat<0.0 || step.beat>4096.0 || step.db < -96.0 || step.db>12.0 {fail error("Invalid automation")}
+        let end=(step.beat*2880000.0/bpm+0.5).to_u64()
+        if end<prev || end>output.len()/2 {fail error("Automation points must be ordered and within song")}
+        let target=db(lane.db+step.db)
+        let delta=(target-gain)/std.num.max(1u64,end-prev).to_f32()
+        for frame in prev..end {
+            let g=gain+delta*(frame-prev).to_f32()
+            output[2*frame]+=source[2*frame]*g
+            output[2*frame+1]+=source[2*frame+1]*g
+        }
+        prev=end
+        gain=target
+    }
+    for k in 2*prev..output.len() {output[k]+=source[k]*gain}
+}

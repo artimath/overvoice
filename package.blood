@@ -1,0 +1,6 @@
+Package {
+    name: "overvoice"
+    src: "src"
+    ffi: Ffi { symbols: ["ov_*"] }
+    deps: [Dep { name: "audio", source: .Blood, caps: [.Fs] }]
+}

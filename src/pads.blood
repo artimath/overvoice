@@ -1,0 +1,67 @@
+namespace overvoice
+
+@derive(Copy)
+priv struct Drum {
+    gain:f32=0.0, age:f32=0.0, ph:f32=0.0, low:f32=0.0, random:u64=11,
+}
+
+priv fn fire(mut s:Synth,j:u64,v:f32) {
+    if j==2 {s.pads[3].gain=0.0}
+    s.pads[j]=Drum {gain:clip(v),random:19+j*73+s.clock}
+}
+
+@export("ov_pad")
+pub fn ov_pad(address:u64,index:u32,velocity:f32) {
+    if index>=16 {return}
+    let s=provide {std.Unsafe} {std.ffi.MutPtr<Synth>.from_raw(address).read()}
+    fire(mut s,index.to_u64(),velocity)
+    provide {std.Unsafe} {std.ffi.MutPtr<Synth>.from_raw(address).write(s)}
+}
+
+priv fn drum(mut d:Drum,j:u64,p:[f32],bank:[f32],sr:f32) -> f32 {
+    let t=d.age
+    let n=idx(p[928+j],65536)
+    let speed=ratio(p[944+j])
+    d.age+=speed/sr
+    let gain=d.gain
+    if n>0 {
+        let pos=t*48000.0
+        if pos>=n.to_f32() {d.gain=0.0;return 0.0}
+        return table(bank,PADS+j*65536,pos/n.to_f32(),n)*gain
+    }
+    let decay:[f32;16]=[9.0,20.0,97.0,12.0,19.0,55.0,12.0,14.0,6.0,4.5,32.0,7.0,43.0,15.0,33.0,5.0]
+    let env=audio.fast_exp2(-decay[j]*t)
+    if env<0.00012 || t>2.8 {d.gain=0.0;return 0.0}
+    let noise=audio.rng_bipolar(mut d.random)
+    d.low=mix(d.low,noise,0.52)
+    let high=noise-d.low
+    let hz:[f32;16]=[48.0,185.0,7030.0,5690.0,335.0,510.0,101.0,155.0,42.0,4120.0,720.0,530.0,3120.0,395.0,1210.0,214.0]
+    let bend=audio.fast_exp2(-t*110.0)
+    d.ph=wrap(d.ph+(hz[j]+(if j==0 {184.0} else {54.0})*bend)*speed/sr)
+    let a=sine(d.ph)
+    let signal=match j {
+        0=>sat(a*1.63+noise*bend*0.27)*0.94,
+        1=>a*env*0.43+noise*0.48+high*0.23,
+        2=>high*0.53+a*0.08,3=>high*0.47+a*sine(t*6720.0)*0.09,
+        4=>(high+noise*0.5)*(if t<0.043 {0.4+0.35*sine(t*71.0)} else {0.32}),
+        5=>a*0.43+sine(1.84*t*hz[j])*0.29+high*0.35,
+        6=>a*0.72+noise*bend*0.42,7=>a*0.68+noise*bend*0.42,
+        8=>sat(a*1.44)*0.83,9=>high*0.28+a*sine(t*2327.0)*0.09,
+        10=>a*0.33+sine(t*913.0)*0.26,11=>sine(d.ph+0.4*sine(t*711.0))*0.39,
+        12=>high*0.49*clip(t*130.0),13=>a*0.49+noise*bend*0.31,
+        14=>a*0.34+high*0.21,_=>sine(t*121.0+t*t*621.0)*0.32+high*t*0.24
+    }
+    gain*signal*env
+}
+
+priv fn drums(mut s:Synth,p:[f32],bank:[f32],sr:f32) -> (f32,f32) {
+    let l:f32=0.0
+    let r:f32=0.0
+    for j in 0..16u64 {
+        if s.pads[j].gain<=0.0 {continue}
+        let v=drum(mut s.pads[j],j,p,bank,sr)
+        let pan=if j==0 || j==1 || j==8 {0.0} else {0.17*sine(j.to_f32()*0.37)}
+        l+=v*(1.0-pan); r+=v*(1.0+pan)
+    }
+    (l*p[924],r*p[924])
+}

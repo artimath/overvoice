@@ -1,0 +1,54 @@
+namespace studio
+
+fn render_instrument(dir:str,id:u64,c:Chart,n:u64) -> bool needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let part=c.tracks[id]
+    let patch:overvoice.Patch=match part.instrument {
+        .Mist=>.Mist,.Opal=>.Opal,.Reed=>.Reed,_=>return false,
+    }
+    let inst=overvoice.instrument(patch)
+    let out=audio.Buffer.silent(48000,n)
+    let beat=2880000.0/c.bpm
+    for e in part.notes {
+        let start=(e.at*beat+0.5).to_u64()
+        let gate=(e.length*beat+0.5).to_u64()
+        overvoice.play(inst,mut out.samples,start,gate,e.key,e.velocity,e.pan,start*1711+e.key*741)
+    }
+    let pad=part.instrument is .Mist
+    let room=audio.HouseholderFdnReverb.new(if pad {2.1} else {1.72},if pad {16.0} else {34.0},0.46)
+    room.set_input_hpf_hz(365.0)
+    room.set_lf_damp(0.48,625.0)
+    room.set_mod_depth(10.0)
+    room.set_early_level(0.21)
+    let tap=(beat*0.75).to_u64()
+    let delay:Vec<f32> = Vec.filled(tap*2,0.0)
+    let lp:[f32;2]=[0.0;2]
+    let hp:[f32;2]=[0.0;2]
+    let duck:f32=0.0
+    let peak:f32=0.0
+    for i in 0..n {
+        let j=i*2
+        let b=i.to_f64()/beat
+        let pump=1.0-(if pad {0.88} else {0.44})*audio.fast_exp2(-6.0*(b-b.floor()).to_f32())
+        let power=out.samples[j].abs()+out.samples[j+1].abs()
+        duck+=(power-duck)*(if power>duck {0.009} else {0.00032})
+        let read_at=2*(i%tap)
+        let sides:[f32;2]=[delay[read_at+1],delay[read_at]]
+        let space=1.0/(1.0+duck*13.0)
+        for q in 0..2u64 {
+            lp[q]+=(sides[q]-lp[q])*0.29
+            hp[q]+=(lp[q]-hp[q])*0.045
+            let echo=lp[q]-hp[q]
+            delay[read_at+q]=out.samples[j+q]+0.31*echo
+            out.samples[j+q]+=echo*space*(if pad {0.105} else {0.37})
+        }
+        let (l,r)=room.step(out.samples[j],out.samples[j+1],false)
+        let wet=if pad {0.42} else {0.26+0.68*space}
+        out.samples[j]=(out.samples[j]+wet*l)*pump
+        out.samples[j+1]=(out.samples[j+1]+wet*r)*pump
+        peak=std.num.max(peak,std.num.max(out.samples[j].abs(),out.samples[j+1].abs()))
+    }
+    let g=0.83/std.num.max(0.18f32,peak)
+    for k in 0..n*2 {out.samples[k]*=g}
+    write_print("$dir/lane$id.wav",out)?
+    true
+}

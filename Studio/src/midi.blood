@@ -1,0 +1,44 @@
+namespace studio
+
+struct Edge {tick:u64,key:u8,vel:u8}
+fn big(mut b:Vec<u8>,n:u64,width:u64) {
+    for i in 0..width {b.push(((n>>((width-i-1)*8))&255).to_u8())}
+}
+fn delta(mut b:Vec<u8>,n:u64) {
+    if n>=16384 {b.push(((n>>14)|128).to_u8())}
+    if n>=128 {b.push((((n>>7)&127)|128).to_u8())}
+    b.push((n&127).to_u8())
+}
+fn midi(c:Chart) -> Vec<u8> fails {audio.Error} {
+    validate_chart(c)?
+    let b:Vec<u8> = [77,84,104,100,0,0,0,6,0,1,0,10,1,224]
+    let tempo:Vec<u8> = [0,255,81,3]
+    big(mut tempo,(60000000.0/c.bpm+0.5).to_u64(),3)
+    tempo.push_bytes([0,255,47,0])
+    b.push_bytes([77,84,114,107]);big(mut b,tempo.len(),4);b.push_bytes(tempo.view_of())
+    for i in 0..c.tracks.len() {
+        let t=c.tracks[i]
+        let events:Vec<Edge> = []
+        for n in t.notes {
+            let tick=(n.at*480.0+0.5).to_u64()
+            let end=std.num.max(tick+1,((n.at+n.length)*480.0+0.5).to_u64())
+            if n.velocity<=0.0 {continue}
+            events.push(Edge {tick,key:n.key.to_u8(),vel:std.num.max(1u8,(127.0*n.velocity+0.5).to_u8())})
+            events.push(Edge {tick:end,key:n.key.to_u8(),vel:0})
+        }
+        events.sort_by(|a:Edge,b:Edge| {if a.tick==b.tick {a.vel.cmp(b.vel)} else {a.tick.cmp(b.tick)}})
+        let lane:Vec<u8> = [0,255,3]
+        delta(mut lane,t.name.len())
+        lane.push_bytes(t.name)
+        let last=0u64
+        for e in events {
+            delta(mut lane,e.tick-last)
+            lane.push((if i>=5 {153u8} else {144u8+i.to_u8()}))
+            lane.push(e.key);lane.push(e.vel)
+            last=e.tick
+        }
+        lane.push_bytes([0,255,47,0])
+        b.push_bytes([77,84,114,107]);big(mut b,lane.len(),4);b.push_bytes(lane.view_of())
+    }
+    b
+}

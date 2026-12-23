@@ -1,0 +1,97 @@
+namespace studio
+
+// A bare WAV is a recording. Only the renderer attaches provenance. Never
+// infer a synthesizer or a patch from the name someone put on the fader.
+@derive(std.Json)
+pub struct Print {recipe:Option<str> = .None,engine:str,patch:str,audio_hash:str,score_hash:str}
+fn digest(bytes:[u8]) -> str {
+    let h=std.hash.blake3(bytes)
+    let out=""
+    for x in h {std.text.push_hex_u64(mut out,x.to_u64(),2)}
+    out
+}
+fn identity(i:Instrument) -> (str,str) {
+    match i {
+        .Felt=>("Modal","Felt"),.Crack=>("Drum","Crack"),.Alloy=>("FM","Alloy"),.Wash=>("FM","Wash"),
+        .Grand=>("VCSL","Grand"),.Tines=>("FM","Tines"),.Sub=>("Additive","Sub"),
+        .Kick=>("Pitch sweep","Kick"),.Snare=>("VCSL","Snare"),.Hats=>("VCSL","Hats"),.Ride=>("VCSL","Ride"),
+        .Mist=>("Overvoice WT","Mist"),.Opal=>("Overvoice WT","Opal"),.Reed=>("Overvoice WT","Reed"),
+    }
+}
+fn stamp_parts(dir:str,mut s:Session,c:Chart,only_synth:bool) needs {std.sys.Fs} fails {std.sys.IoError,audio.Error} {
+    if c.bpm!=s.bpm {fail error("Score and session tempo differ")}
+    let score=digest(std.bytes.of_str(std.json.encode(c)).view_of())
+    for i in 0..9u64 {
+        if only_synth && i!=2 && i!=3 {continue}
+        let (engine,patch)=identity(c.tracks[i].instrument)
+        let file="lane$i.wav"
+        let bytes=std.sys.Fs.read("$dir/$file")?
+        let found=false
+        for j in 0..s.lanes.len() {
+            if s.lanes[j].file!=file {continue}
+            found=true
+            s.lanes[j].source=.Some(Print {engine:engine.clone(),patch:patch.clone(),audio_hash:digest(bytes.view_of()),score_hash:score.clone()})
+        }
+        if !found {fail error("No mixer lane for $file")}
+    }
+}
+fn check_prints(dir:str,s:Session) needs {std.sys.Fs} fails {std.sys.IoError,audio.Error,std.Malformed} {
+    let score=""
+    for lane in s.lanes {
+        if lane.source is .Some(print) {
+            if score.is_empty() {
+                let c=read<Chart>("$dir/chart.json")?
+                validate_chart(c)?
+                if s.bpm!=c.bpm {fail error("Score and session tempo differ")}
+                score=digest(std.bytes.of_str(std.json.encode(c)).view_of())
+                for i in 0..9u64 {
+                    for l in s.lanes {
+                        if l.file=="lane$i.wav" && l.source is .Some(src) {
+                            let (engine,patch)=identity(c.tracks[i].instrument)
+                            if src.engine!=engine || src.patch!=patch {fail error("Patch changed on ${l.name}. Render the score again.")}
+                        }
+                    }
+                }
+            }
+            if print.recipe is .Some(recipe) {
+                let patch=read<Stack>("$dir/stack.json")?
+                if recipe!=digest(std.bytes.of_str(std.json.encode(patch)).view_of()) {fail error("Unison settings changed. Render the stack again.")}
+            }
+            if print.score_hash!=score {fail error("Score changed. Render the score again.")}
+        }
+    }
+}
+
+fn stamp_stack(dir:str,mut s:Session,c:Chart,patch:Stack) needs {std.sys.Fs} fails {std.sys.IoError,audio.Error} {
+    let score=digest(std.bytes.of_str(std.json.encode(c)).view_of())
+    let names=["Horizon","Crown","Spark","Unison"]
+    let gains:[f32;4]=[-11.5,-19.0,-10.5,-21.5]
+    for i in 0..4u64 {
+        let file="stack$i.wav"
+        let bytes=std.sys.Fs.read("$dir/$file")?
+        let source=Print {engine:"Saw",patch:names[i].clone(),audio_hash:digest(bytes.view_of()),score_hash:score.clone(),
+            recipe:.Some(digest(std.bytes.of_str(std.json.encode(patch)).view_of()))}
+        let found=false
+        for j in 0..s.lanes.len() {
+            if s.lanes[j].file==file {
+                s.lanes[j].source=.Some(source.clone())
+                found=true
+            } else if s.lanes[j].name==names[i] {fail error("Reserved stack name")}
+        }
+        if !found {s.lanes.push(Lane {name:names[i].clone(),file,db:gains[i],source:.Some(source.clone())})}
+    }
+}
+
+// Alternate arrangements can share hundreds of megabytes of identical
+// prints. Keep identical files in place. Replace changed files atomically.
+fn write_print(path:str,buf:audio.Buffer) needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let data=audio.encode_wav_i24(buf)?
+    if std.sys.Fs.exists(path)? {
+        let info=std.sys.Fs.lstat(path)?
+        if info.kind is .File && info.len==data.len() {
+            let old=std.sys.Fs.read(path)?
+            if old.view_of()==data.view_of() {return}
+        }
+    }
+    std.sys.Fs.write_atomic(path,data.view_of())?
+}

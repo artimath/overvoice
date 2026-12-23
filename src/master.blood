@@ -1,0 +1,89 @@
+namespace overvoice
+
+// Two pass mastering chain for interleaved 48 kHz stereo. Sum the deepest
+// bass to mono before measuring dynamics, then apply a linked gain to both
+// channels. Coefficients correspond to 25, 115 and 4600 Hz.
+@export("ov_bus")
+pub fn ov_bus(mut x:[f32],mut m:[f32],bass:f32,air:f32,width:f32,drive:f32) -> i32 {
+    bus(mut x,mut m,bass,air,width,drive)
+}
+
+pub fn bus(mut x:[f32],mut m:[f32],bass:f32,air:f32,width:f32,drive:f32) -> i32 {
+    if m.len()<12 || x.len()%2!=0 {return -1}
+    for i in 0..x.len()/2 {
+        let k=i*2
+        for j in 0..2u64 {
+            let input=x[k+j]
+            m[j]=mix(m[j],input,0.00326)
+            let clean=input-m[j]
+            m[2+j]=mix(m[2+j],clean,0.01494)
+            m[4+j]=mix(m[4+j],clean,0.452)
+            x[k+j]=clean+m[2+j]*(bass-1.0)+(clean-m[4+j])*(air-1.0)
+        }
+        let mid=(x[k]+x[k+1])*0.5
+        let side=((x[k]-x[k+1])-(m[2]-m[3])*bass)*0.5*width
+        let power=(mid*mid+side*side)*drive*drive
+        m[6]=mix(m[6],power,if power>m[6] {0.00115} else {0.00019})
+        let envelope=m[6].sqrt()
+        let gain=drive*(if envelope>0.22 {(0.22/envelope).sqrt().sqrt()} else {1.0})
+        x[k]=(mid+side)*gain
+        x[k+1]=(mid-side)*gain
+    }
+    0
+}
+
+// Blackman-windowed sinc at one quarter, one half and three quarters of
+// a sample. Check the reconstruction as well as the stored waveform.
+priv fn intersample(x:[f32],i:u64) -> f32 {
+    let taps:[f32;48]=[-0.0002498180,0.0017681750,-0.0059955349,0.0154912161,-0.0345300007,0.0721794778,-0.1630195067,0.8967047937,0.2895787107,-0.1057302544,0.0500258217,-0.0234394137,0.0098715498,-0.0034129936,0.0007830557,-0.0000252786,
+        -0.0001492781,0.0017078792,-0.0064579991,0.0175787207,-0.0403416098,0.0849361269,-0.1838220161,0.6265481763,0.6265481763,-0.1838220161,0.0849361269,-0.0403416098,0.0175787207,-0.0064579991,0.0017078792,-0.0001492781,
+        -0.0000252786,0.0007830557,-0.0034129936,0.0098715498,-0.0234394137,0.0500258217,-0.1057302544,0.2895787107,0.8967047937,-0.1630195067,0.0721794778,-0.0345300007,0.0154912161,-0.0059955349,0.0017681750,-0.0002498180]
+    let best=x[i].abs()
+    if i<14 || i+16>=x.len() {return best}
+    for phase in 0..3u64 {
+        let y:f32=0.0
+        for k in 0..16u64 {y+=x[i-14+k*2]*taps[phase*16+k]}
+        if y.abs()>best {best=y.abs()}
+    }
+    best
+}
+
+// Caller supplies the future samples as read-ahead after the processed
+// portion. Compute one maximum per 1 ms cell and ramp to it before the peak.
+@export("ov_limit")
+pub fn ov_limit(mut x:[f32],frames:u32,mut m:[f32],ceiling:f32) -> i32 {
+    limit(mut x,frames,mut m,ceiling)
+}
+
+pub fn limit(mut x:[f32],frames:u32,mut m:[f32],ceiling:f32) -> i32 {
+    let size=frames.to_u64()
+    if m.len()<2 || x.len()<2*(size+144) {return -1}
+    let pos=0u64
+    let ahead=ceiling
+    let later=ceiling
+    for i in 0..192u64 {
+        let v=intersample(x,i)
+        if i<96 {if v>ahead {ahead=v}} else if v>later {later=v}
+    }
+    while pos<size {
+        let peak=if ahead>later {ahead} else {later}
+        ahead=later
+        later=ceiling
+        for i in 2*(pos+96)..2*(pos+144) {
+            let v=intersample(x,i)
+            if v>later {later=v}
+        }
+        if later>peak {peak=later}
+        let target=ceiling/peak
+        let high=std.num.clamp(pos+48,0,size)
+        let delta=(target-m[0])/48.0
+        for i in pos..high {
+            m[0]=if delta<0.0 {m[0]+delta} else {mix(m[0],target,0.00025)}
+            if m[0]<m[1] {m[1]=m[0]}
+            x[i*2]=audio.clamp_f32(x[i*2]*m[0],-ceiling,ceiling)
+            x[i*2+1]=audio.clamp_f32(x[i*2+1]*m[0],-ceiling,ceiling)
+        }
+        pos=high
+    }
+    0
+}

@@ -1,0 +1,157 @@
+namespace overvoice
+
+priv const VOICES: u64 = 12
+priv const ZONE: u64 = 131072
+priv const BANK: u64 = 524288
+priv const SPECTRA: u64 = 1572864
+priv const TABLES: u64 = 1579008
+priv const PADS: u64 = 1677312
+priv const STORE: u64 = 2725888
+priv const DELAY: u64 = 131072
+
+priv fn clip(x: f32) -> f32 { audio.clamp_f32(x, 0.0, 1.0) }
+priv fn bipolar(x: f32) -> f32 { audio.clamp_f32(x,-1.0,1.0) }
+priv fn wrap(x: f32) -> f32 { x - x.floor() }
+priv fn sine(x: f32) -> f32 { audio.fast_sin01(wrap(x)) }
+priv fn mix(a: f32,b: f32,t: f32) -> f32 { a + (b-a)*t }
+priv fn ratio(n: f32) -> f32 { audio.fast_exp2(audio.clamp_f32(n/12.0,-12.0,12.0)) }
+priv fn sat(x: f32) -> f32 { audio.tanh7(audio.clamp_f32(x,-4.0,4.0)) }
+priv fn idx(x: f32, top: u64) -> u64 { audio.clamp_f32(x,0.0,top.to_f32()).to_u64() }
+
+@derive(Copy)
+priv struct Filter {
+    a: f32 = 0.0, b: f32 = 0.0, prev: f32 = 0.0,
+}
+
+@derive(Copy)
+priv struct Voice {
+    active: bool = false, held: bool = false,
+    note: u32 = 0, key: f32 = 0.0, vel: f32 = 0.0, age: f32 = 0.0,
+    env: [f32; 4] = [0.0;4], release: [f32;4] = [0.0;4], tail: f32 = 0.0,
+    phase: [f32;24] = [0.0;24], sub: f32 = 0.0,
+    previous: [f32;5] = [0.0;5], walk: [f32;3] = [0.0;3],
+    filter: [Filter;4] = [Filter {};4], random: u64 = 1,
+}
+
+@derive(Copy)
+priv struct Rack {
+    lp: [f32;2] = [0.0;2], hp: [f32;2] = [0.0;2],
+    ph: f32 = 0.0, level: f32 = 0.0,
+    poles: [f32;12] = [0.0;12],
+}
+
+@derive(Copy)
+priv struct Synth {
+    pads: [Drum;16] = [Drum {};16],
+    voices: [Voice;12] = [Voice {};12],
+    clock: u64 = 0, serial: u64 = 0,
+    lfo: [f32;10] = [0.0;10], chaos: [f32;30] = [0.1;30],
+    rack: [Rack;12] = [Rack {};12],
+    last: f32 = 60.0, step: u64 = 0, next: f32 = 0.0, gate: f32 = 0.0,
+    pattern_note: u32 = 128, down: [f32;128] = [0.0;128],
+}
+
+priv fn release_voice(mut v: Voice) {
+    if v.held { v.release = v.env; v.held = false; v.tail = 0.0 }
+}
+
+priv fn note(mut s: Synth, key: u32, velocity: f32, mono: bool, legato: bool) {
+    if velocity <= 0.0 {
+        for j in 0..VOICES {
+            if s.voices[j].note == key { release_voice(mut s.voices[j]) }
+        }
+        return
+    }
+    let slot: u64 = 0
+    if !mono {
+        let rank: f32 = -1.0
+        for j in 0..VOICES {
+            let v = s.voices[j]
+            if !v.active || v.note == key { slot = j; break }
+            let value = v.age + (if v.held { 0.0 } else { 1000.0 })
+            if value > rank { slot = j; rank = value }
+        }
+    }
+    s.serial += 1
+    if mono && legato && s.voices[0].held {
+        s.voices[0].note = key
+        s.voices[0].vel = velocity
+    } else {
+        let k = if s.serial > 1 { s.last } else { key.to_f32() }
+        s.voices[slot] = Voice { active:true, held:true, note:key, key:k, vel:velocity, random:s.serial*7919+31 }
+    }
+    s.last = key.to_f32()
+}
+
+priv fn advance_env(mut v: Voice,p:[f32],dt:f32) {
+    for i in 0..4u64 {
+        let k = 144+i*6
+        let scale = if p[k+5] > 0.5 { 60.0/p[1] } else { 1.0 }
+        let t = v.age / scale
+        let a = p[k]+0.0004
+        let h = a+p[k+1]
+        if !v.held {
+            let u = clip(v.tail / (scale*p[k+4]+0.002))
+            v.env[i] = v.release[i]*(1.0-u)*(1.0-u)
+        } else if t < a { v.env[i] = t/a }
+        else if t < h { v.env[i]=1.0 }
+        else {
+            let u = 1.0-clip((t-h)/(p[k+2]+0.0004))
+            v.env[i]=mix(p[k+3],1.0,u*u)
+        }
+    }
+    v.age += dt
+    if !v.held {
+        v.tail += dt
+        if v.env[0] <= 0.000001 { v.active=false }
+    }
+}
+
+priv fn sequence(mut s:Synth,p:[f32],dt:f32) {
+    let mode=idx(p[768],6)
+    if s.pattern_note < 128 {
+        s.gate -= dt
+        if s.gate <= 0.0 || mode == 0 {
+            note(mut s,s.pattern_note,0.0,false,false)
+            s.pattern_note=128
+        }
+    }
+    if mode==0 { s.next=0.0; s.step=0; return }
+    s.next -= dt
+    if s.next>0.0 { return }
+    let len=std.num.clamp(idx(p[769],32),1,32)
+    let k=(s.step+idx(p[773],31))%len
+    let duration=60.0/p[1]/p[770]*(if s.step%2==0 { 1.0+p[771] } else { 1.0-p[771] })
+    s.next += duration
+    let pitch=p[800+k]
+    let vel=p[832+k]
+    if p[926]>0.5 {
+        for j in 0..16u64 {
+            let hit=p[1024+32*j+k]
+            if hit>0.0 {fire(mut s,j,hit)}
+        }
+    }
+    if mode>=2 {
+        let chord:[u32;128]=[0;128]
+        let n=0u64
+        for j in 0..128u64 { if s.down[j]>0.0 { chord[n]=j.to_u32(); n+=1 } }
+        if n==0 { if p[926]>0.5 { s.step+=1 } else { s.step=0 }; return }
+        let size=n*std.num.clamp(idx(p[772],4),1,4)
+        let q=s.step%size
+        if mode==3 { q=size-1-q }
+        if mode==4 && size>1 {
+            let z=s.step%(2*size-2)
+            q=if z>=size {2*size-2-z} else {z}
+        }
+        if mode==5 { q=((s.step*7919+17)*137%65521)%size }
+        pitch=chord[q%n].to_f32()+12.0*(q/n).to_f32()+(if mode==6 {pitch-60.0} else {0.0})
+        vel *= s.down[chord[q%n].to_u64()]
+    }
+    if vel>0.0 && p[864+k]>0.0 {
+        let key=idx(pitch+p[774],127).to_u32()
+        note(mut s,key,vel,p[7]>0.0,p[7]>1.0)
+        s.gate=duration*p[864+k]
+        s.pattern_note=key
+    }
+    s.step+=1
+}

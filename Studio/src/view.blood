@@ -1,0 +1,98 @@
+namespace studio
+fn color(n:u32) -> ui.Color {ui.Color.from_rgb(n,1.0)}
+fn shade(n:u32) -> ui.Style {ui.Style {bg:.Some(color(n)),radius:5.0}}
+fn ink(n:u32,size:f32) -> ui.Style {ui.Style {color:.Some(color(n)),font:ui.Font.sized(size,ui.FACE_SEMIBOLD)}}
+fn button(bg:u32,fg:u32) -> ui.Style {
+    ui.Style {radius:5.0,bg:.Some(color(bg)),color:.Some(color(fg)),pad:ui.Insets.xy(10.0,6.0),
+        hover_bg:.Some(color(0x57637a)),pressed_bg:.Some(color(0x657388)),font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD)}
+}
+fn stamp(time:f64) -> str {
+    let t=time.to_u64()
+    let rest=t%60
+    if rest<10 {"${t/60}:0$rest"} else {"${t/60}:$rest"}
+}
+fn draw(s:Desk,mut v:ui.View<Msg>) {
+    let song=s.song
+    let selected=cue_at(s)
+    let regular=v.style(button(0x282f3e,0xe1e6ed))
+    let lit=v.style(button(0xa0f6ca,0x122d25))
+    let text=v.style(ink(0xe7ecf3,14.0))
+    let quiet=v.style(ink(0x9eacc1,12.0))
+    let focus=v.style(ink(0xafffda,13.0))
+    let c=song.cues.len()
+    let cell=std.num.max(7.0f32,(v.width()-504.0)/c.to_f32()-3.0)
+    let palette:[u32;8]=[0x62dab8,0x59bad9,0x8faffc,0xb499f7,0xb499f7,0x7cb4ff,0x7de1bd,0x718aaf]
+    v.col("studio",ui.Box {h:.Fill,pad:ui.Insets.xy(23.0,18.0),gap:13.0,style:v.style(shade(0x11151d))}) {mut v=>
+        v.row("top",ui.Box {gap:14.0,align:.Center}) {mut v=>
+            v.label_styled("OVERVOICE  /  STUDIO",focus)
+            v.label_styled(song.name,v.style(ink(0xf5f6f8,25.0)))
+            v.space()
+            v.label_styled("${song.bpm.to_u64()} BPM     48 kHz     24 BIT",quiet)
+            v.button_styled("next","Next song",regular,.Next)
+            v.button_styled("reload","Revert",regular,.Reset)
+            v.button_styled("save","Save",regular,.Save)
+            v.button_styled("print","Export WAV",lit,.Export)
+        }
+        v.row("transport",ui.Box {gap:7.0,align:.Center,pad:ui.Insets.xy(12.0,11.0),style:v.style(shade(0x1b212d))}) {mut v=>
+            v.button_styled("stop","Stop",regular,.Stop)
+            v.button_styled("toggle",if s.active {"Pause"} else {"Play"},lit,.Toggle)
+            v.button_styled("back","−5s",regular,.Skip {by: -5.0})
+            v.button_styled("ahead","+5s",regular,.Skip {by:5.0})
+            v.button_styled("loop","Loop section",if s.repeat {lit} else {regular},.Loop)
+            v.label_styled("   ${stamp(s.pos)}   /   ${stamp(s.duration)}",text)
+            v.space()
+            v.label_styled(song.cues[selected].name,focus)
+            v.label_styled("   BAR  ${(s.pos*song.bpm/240.0).to_u64()+1}",quiet)
+        }
+        v.row("cues",ui.Box {gap:3.0,align:.Center}) {mut v=>
+            v.text_box("left","MIXER                    SOUND                                       GAIN   /   dB",.Fixed(432.0),.Fixed(22.0),quiet)
+            for j in 0..c {
+                let label=if cell>42.0 {stamp(song.cues[j].beat*60.0/song.bpm)} else {"${j+1}"}
+                v.button_box("cue$j",label,.Fixed(cell),.Fixed(26.0),if j==selected {lit} else {regular},.CueAt {i:j})
+            }
+        }
+        v.scroll("tracks",ui.Box {h:.Fill}) {mut v=>
+            v.col("lanes",ui.Box {gap:3.0}) {mut v=>
+                for i in 0..song.lanes.len() {
+                    let a=song.lanes[i]
+                    let muted=if s.solo==0 {a.mute} else {s.solo!=i+1}
+                    let tint=if muted {0x384052u32} else if a.vocal {0xff91ae} else if i>=9 {0xf4b675} else {palette[i%8]}
+                    let fill=v.style(ui.Style {bg:.Some(color(tint)),radius:1.5})
+                    v.row("lane$i",ui.Box {gap:3.0,h:.Fixed(35.0),align:.Center}) {mut v=>
+                        v.row("head",ui.Box {gap:4.0,w:.Fixed(432.0),align:.Center}) {mut v=>
+                            v.rect("stripe",ui.Box {w:.Fixed(4.0),h:.Fixed(24.0),style:fill})
+                            v.text_box("name",a.name,.Fixed(92.0),.Fixed(22.0),if muted {quiet} else {text})
+                            let label=match a.source {.None=>"Audio",.Some(src)=>"${src.engine} · ${src.patch}"}
+                            v.text_box("source",label,.Fixed(111.0),.Fixed(22.0),quiet)
+                            v.button_box("mute","M",.Fixed(32.0),.Fixed(26.0),if a.mute {v.style(button(0xf4b675,0x151515))} else {regular},.Mute {i})
+                            v.button_box("solo","S",.Fixed(32.0),.Fixed(26.0),if s.solo==i+1 {lit} else {regular},.Solo {i})
+                            v.button_box("minus","−",.Fixed(31.0),.Fixed(26.0),regular,.Level {i,delta: -1.0})
+                            let signed=(a.db*10.0).round().to_i64()
+                            let sign=if signed<0 {"−"} else {""}
+                            let db=signed.abs()
+                            v.text_box("gain","$sign${db/10}.${db%10}",.Fixed(52.0),.Fixed(20.0),quiet)
+                            v.button_box("plus","+",.Fixed(31.0),.Fixed(26.0),regular,.Level {i,delta:1.0})
+                        }
+                        for j in 0..c {
+                            let bg=if selected==j {0x2d3949u32} else if j%2==0 {0x1b212e} else {0x1e2532}
+                            v.row("slot$j",ui.Box {w:.Fixed(cell),h:.Fixed(31.0),gap:1.0,align:.Center,style:v.style(shade(bg))}) {mut v=>
+                                v.on_click(.CueAt {i:j})
+                                for k in 0..6u64 {
+                                    let amp=s.peaks[(i*c+j)*6+k]
+                                    let height=if amp<0.00025 {1.0f32} else {std.num.min(27.0f32,4.0+27.0*amp.sqrt())}
+                                    v.rect("peak$k",ui.Box {w:.Fill,h:.Fixed(height),style:if amp<0.00025 {v.style(shade(bg))} else {fill}})
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.row("foot",ui.Box {gap:14.0,align:.Center}) {mut v=>
+            v.label_styled(if s.pending {"Mix changes pending"} else if s.modified {"Unsaved mix"} else {s.info},focus)
+            v.space()
+            v.label_styled("Select a section to jump     /     M  mute     S  solo",quiet)
+            v.button_styled("apply","Apply mix",if s.pending {lit} else {regular},.Apply)
+        }
+    }
+}

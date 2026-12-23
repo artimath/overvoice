@@ -1,0 +1,50 @@
+namespace studio
+
+@derive(std.Json)
+struct Finish {
+    warmth:f32=0.14, grit:f32=0.06, low_mid:f32= -0.9, presence:f32=1.1, deharsh:f32=0.34,
+}
+// Linked dynamic upper-mid attenuation. A shared detector preserves the
+// image on a loud consonant or the first milliseconds of a saw chord.
+fn check_finish(p:Finish) fails {audio.Error} {
+    if p.grit<0.0 || p.grit>1.0 || p.warmth<0.0 || p.warmth>1.0 || p.deharsh<0.0 || p.deharsh>1.0 ||
+       p.low_mid.abs()>4.0 || p.presence.abs()>4.0 {fail error("Invalid mix bus settings")}
+}
+fn polish(mut pcm:[f32],p:Finish) fails {audio.Error} {
+    check_finish(p)?
+    let tape=audio.TapeSaturator4x.new()
+    let band:[f32;2]=[0.0;2]
+    let lp:[f32;2]=[0.0;2]
+    let hp:[f32;2]=[0.0;2]
+    let body:[f32;2]=[0.0;2]
+    let upper:[f32;2]=[0.0;2]
+    let envelope:f32=0.0
+    let body_gain=db(p.low_mid)-1.0
+    let bite=db(p.presence)-1.0
+    for i in 0..pcm.len()/2 {
+        let k=2*i
+        for j in 0..2u64 {
+            let x=pcm[k+j]
+            hp[j]+=(x-hp[j])*0.023
+            body[j]+=(x-body[j])*0.065
+            lp[j]+=(x-lp[j])*0.217
+            upper[j]+=(x-upper[j])*0.528
+            band[j]=upper[j]-lp[j]
+        }
+        let power=(band[0]*band[0]+band[1]*band[1])*0.5
+        envelope+=(power-envelope)*(if power>envelope {0.006} else {0.00037})
+        let gain=bite-std.num.min(1.0f32,std.num.max(0.0f32,(envelope.sqrt()-0.038)*16.0))*p.deharsh
+        for j in 0..2u64 {pcm[k+j]+=(body[j]-hp[j])*body_gain+band[j]*gain}
+        let (l,r)=tape.step(pcm[k],pcm[k+1],p.grit,p.warmth)
+        pcm[k]=l;pcm[k+1]=r
+    }
+}
+fn verify_ceiling(mut pcm:[f32],ceiling:f32) {
+    let meter=audio.measure_lufs(pcm,48000)
+    // Allow for different reconstruction filters in playback and codec QA.
+    let target=ceiling-0.62
+    if meter.true_peak_dbtp>target {
+        let gain=db(target-meter.true_peak_dbtp-0.03)
+        for k in 0..pcm.len() {pcm[k]*=gain}
+    }
+}

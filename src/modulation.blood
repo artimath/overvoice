@@ -1,0 +1,145 @@
+namespace overvoice
+
+priv fn lfos(mut s:Synth,p:[f32],dt:f32) -> [f32;10] {
+    let result:[f32;10]=[0.0;10]
+    for j in 0..10u64 {
+        let k=168+j*8
+        let rate=p[k]*(if p[k+2]>0.5 {p[1]/60.0} else {1.0})
+        s.lfo[j]=wrap(s.lfo[j]+dt*rate*(if p[k+4]>0.5 {-1.0} else {1.0}))
+        let t=wrap(s.lfo[j]+p[k+3])
+        let kind=idx(p[k+1],7)
+        if kind==5 || kind==6 {
+            let o=j*3
+            let x=s.chaos[o]
+            let y=s.chaos[o+1]
+            let z=s.chaos[o+2]
+            let h=audio.clamp_f32(rate*dt*3.0,0.0,0.006)
+            if kind==5 {
+                s.chaos[o]+=h*10.0*(y-x)
+                s.chaos[o+1]+=h*(x*(28.0-z)-y)
+                s.chaos[o+2]+=h*(x*y-2.666667*z)
+            } else {
+                s.chaos[o]-=h*(y+z)
+                s.chaos[o+1]+=h*(x+0.2*y)
+                s.chaos[o+2]+=h*(0.2+z*(x-5.7))
+            }
+            for a in o..o+3 {s.chaos[a]=audio.clamp_f32(s.chaos[a],-50.0,50.0)}
+        }
+        let node=idx(t*16.0,15)
+        let a=256+j*16
+        let raw=match kind {
+            0=>sine(t),1=>1.0-4.0*(t-0.5).abs(),2=>2.0*t-1.0,
+            3=>if t<0.5 {1.0} else {-1.0},
+            4=>mix(p[a+node],p[a+(node+1)%16],t*16.0-node.to_f32()),
+            5=>bipolar(s.chaos[j*3]/18.0),6=>bipolar(s.chaos[j*3]/10.0),
+            _=>p[a+node]
+        }
+        result[j]=raw*p[k+5]
+    }
+    result
+}
+
+priv fn modulation(v:Voice,p:[f32],lfo:[f32]) -> [f32;48] {
+    let source:[f32;36]=[0.0;36]
+    let values:[f32;48]=[0.0;48]
+    source[0]=1.0
+    for i in 0..4u64 {source[i+1]=v.env[i]}
+    for i in 0..10u64 {source[i+5]=lfo[i]*clip((v.age-p[174+i*8])/(0.0001+p[175+i*8]))}
+    for i in 0..8u64 {source[i+15]=p[8+i]}
+    source[23]=v.vel
+    source[24]=(v.key-60.0)/60.0
+    source[25]=p[3]
+    source[26]=p[129]
+    source[27]=p[2]/12.0
+    for j in 0..5u64 {source[28+j]=v.previous[j]}
+    source[33]=p[130]
+    source[34]=p[131]
+    source[35]=p[132]
+    for i in 0..32u64 {
+        let o=416+i*8
+        if p[o+2]==0.0 || p[o+5]>0.5 {continue}
+        let a=source[idx(p[o],35)]
+        let b=source[idx(p[o+3],35)]
+        let x=mix(a,a*a.abs(),p[o+4])
+        let y=mix(b,b*b.abs(),p[o+6])
+        let dest=idx(p[o+1],47)
+        values[dest]+=x*y*p[o+2]
+        if dest>=24 && dest<32 {source[dest-9]=clip(p[dest-16]+values[dest])}
+    }
+    values
+}
+
+priv fn voice_sample(mut v:Voice,p:[f32],bank:[f32],m:[f32],sr:f32) -> (f32,f32,f32,f32) {
+    let dt=1.0/sr
+    v.key=mix(v.key,v.note.to_f32(),clip(dt/(p[6]*0.17+0.0000001)))
+    let key=v.key+p[2]+p[133]
+    let left:[f32;3]=[0.0;3]
+    let right:[f32;3]=[0.0;3]
+    let rng=audio.rng_bipolar(mut v.random)
+    let sub=440.0*ratio(key-69.0+p[134])*dt
+    v.sub=wrap(v.sub+sub)
+    let bottom=wave(v.sub,sub,p[135],0,0,bank)*clip(p[4]+m[44])+rng*clip(p[5]+m[45])
+    left[0]=bottom
+    right[0]=bottom
+    for j in 0..3u64 {
+        let o=16+j*32
+        let gain=clip(p[o]+m[3+j])
+        if gain<=0.0 || v.note.to_f32()<p[o+24] || v.note.to_f32()>p[o+25] || v.vel<p[o+26] || v.vel>p[o+27] {continue}
+        let shape=clip(p[o+2]+m[j])
+        let fm=v.previous[(j+2)%3]
+        let wa=idx(p[o+8],9)
+        let wb=idx(p[o+9],9)
+        let x=clip(p[o+10]+m[12+j])
+        let y=clip(p[o+11]+m[15+j])
+        let f=440.0*ratio(key-69.0+p[o+3]+p[o+4]*0.01+24.0*m[6+j])
+        let frequency=f*(1.0+(if wa==7 {x*fm*3.0} else {0.0})+(if wb==7 {y*fm*3.0} else {0.0}))
+        let count=if p[o+1]==0.0 {std.num.clamp(idx(p[o+5],8),1,8)} else {1u64}
+        let l:f32=0.0
+        let r:f32=0.0
+        for q in 0..count {
+            let slot=j*8+q
+            let spread=if count==1 {0.0} else {2.0*q.to_f32()/(count-1).to_f32()-1.0}
+            if v.age==0.0 {v.phase[slot]=wrap(p[o+23]+p[o+30]*audio.rng_bipolar(mut v.random))}
+            let step=audio.clamp_f32(frequency*dt*(1.0+0.04*p[o+6]*spread),-0.46,0.46)
+            let a=warp(v.phase[slot],wa,x,fm)
+            let phase=warp(wrap(a),wb,y,fm)
+            let signal=source_sample(mut v,j,p,bank,phase,step.abs(),shape,dt)
+            if wa==8 {signal=mix(signal,signal*fm,x)}
+            if wb==8 {signal=mix(signal,signal*fm,y)}
+            if wa==9 {signal=sat(signal*(1.0+12.0*x))}
+            if wb==9 {signal=sat(signal*(1.0+12.0*y))}
+            v.phase[slot]=wrap(v.phase[slot]+step)
+            let pan=bipolar(p[o+7]+m[9+j]+spread*p[o+31])
+            l+=signal*(1.0-pan).sqrt()
+            r+=signal*(1.0+pan).sqrt()
+        }
+        let level=gain/count.to_f32().sqrt()
+        let route=idx(p[o+22],3)
+        v.previous[j]=bipolar((l+r)*0.5*level)
+        if route==3 {
+            left[0]+=l*level*0.5; right[0]+=r*level*0.5
+            left[1]+=l*level*0.5; right[1]+=r*level*0.5
+        } else {
+            left[route]+=l*level;right[route]+=r*level
+        }
+    }
+    for k in 0..2u64 {
+        let j=if p[128]==2.0 {1-k} else {k}
+        let o=112+j*8
+        let cut=p[o+1]+m[18+j]+p[o+4]*v.env[1]+p[o+6]*(v.key-60.0)/120.0
+        let kind=idx(p[o],8)
+        let res=clip(p[o+2]+m[20+j])
+        let drive=clip(p[o+3]+m[22+j])
+        let a=svf(mut v.filter[2*j],left[j],kind,cut,res,drive,sr)
+        let b=svf(mut v.filter[2*j+1],right[j],kind,cut,res,drive,sr)
+        left[j]=mix(left[j],a,p[o+5])
+        right[j]=mix(right[j],b,p[o+5])
+        v.previous[j+3]=bipolar(a+b)
+        if k==0 && p[128]>0.0 {
+            left[1-j]+=left[j];right[1-j]+=right[j];left[j]=0.0;right[j]=0.0
+        }
+    }
+    let amp=v.env[0]*v.vel*0.37
+    advance_env(mut v,p,dt)
+    ((left[0]+left[1])*amp,(right[0]+right[1])*amp,left[2]*amp,right[2]*amp)
+}

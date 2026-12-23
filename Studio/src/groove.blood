@@ -1,0 +1,64 @@
+namespace studio
+
+@derive(std.Json,Copy)
+enum Groove { House, Broken, Half, Surge }
+// The long form sets up a stable four-on-the-floor pulse, then breaks
+// the kick against that memory for four bars at the second entrance.
+fn electronic(g:Groove,bpm:f64,swing:f64,bars:u64) -> Chart fails {audio.Error} {
+    let c=arrange(bpm,swing)
+    c.tracks[0].instrument=.Felt
+    c.tracks[6].instrument=.Crack
+    c.tracks[7].instrument=.Alloy
+    c.tracks[8].instrument=.Wash
+    for i in 0..9u64 {
+        if i==5 || i==6 || i==7 {
+            let keep:Vec<Event> = []
+            for e in c.tracks[i].notes {
+                let b=(e.at/4.0).to_u64()
+                let vary=(g is .Broken || g is .Half) && b>=24 && b<40 || g is .Surge && b>=56 && b<60
+                if !vary || i==7 && !(g is .Half) {keep.push(e)}
+            }
+            c.tracks[i].notes=move keep
+        }
+    }
+    for b in 0..72u64 {
+        let base=b*16
+        let drop=(b>=24 && b<40)||(b>=56 && b<72)
+        let broken=g is .Broken && b>=24 && b<40 || g is .Surge && b>=56 && b<60
+        if broken {
+            hit(mut c,5,base,36,0.64,1.0)
+            hit(mut c,5,base+(if b%2==0 {10} else {7}),36,0.53,0.91)
+            if b%2==1 {hit(mut c,5,base+10,36,0.48,0.69)}
+            for j in [4u64,12u64] {hit(mut c,6,base+j,38,0.5,0.96,6.0)}
+            hit(mut c,6,base+9,40,0.11,0.23,2.5,-0.42)
+        } else if g is .Half && b>=24 && b<40 {
+            hit(mut c,5,base,36,0.8,1.0)
+            hit(mut c,5,base+6,36,0.32,0.67)
+            hit(mut c,5,base+11,36,0.55,0.82)
+            hit(mut c,6,base+8,38,0.82,1.0,11.0)
+            for q in 0..8u64 {hit(mut c,7,base+2*q,if q%4==2 {46} else {42},0.22,if q%2==0 {0.66} else {0.39},1.0)}
+        } else if g is .Surge && drop && b%8!=7 {
+            if b%2==1 {hit(mut c,6,base+7,40,0.13,0.28,3.8,0.34)}
+            if b%4==3 {hit(mut c,7,base+13,44,0.13,0.42,1.5,-0.48)}
+            if b>=64 {hit(mut c,8,base+2,49,0.55,0.22,6.0,-0.21)}
+        }
+    }
+    if bars==76 {return c}
+    if bars<1 || bars>16 {fail error("Use a 1–16 bar study or the full 76 bars")}
+    c.bars=bars
+    for i in 0..9u64 {
+        let events:Vec<Event> = []
+        for e in c.tracks[i].notes {
+            if e.at>=96.0 && e.at<96.0+4.0*bars.to_f64() {
+                let note=e
+                note.at-=96.0
+                events.push(note)
+            }
+        }
+        c.tracks[i].notes=move events
+    }
+    c
+}
+
+@derive(std.Json)
+struct Study {groove:Groove,bars:u64=76,bpm:f64=128.0,swing:f64=0.105}

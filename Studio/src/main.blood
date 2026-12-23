@@ -1,0 +1,99 @@
+namespace studio
+pub fn main() -> u8 {
+    provide {std.sys.Host,Mac} {
+        try {
+            let args=std.os.args()
+            let home=std.sys.Env.var("HOME") ?? ""
+            let root=std.sys.Env.var("OVERVOICE_HOME") ?? "$home/Music/Overvoice"
+            if args.is_empty() || args.get_cloned(0)==.Some("mcp") || args.get_cloned(0)==.Some("starter") {
+                prepare_bank(root,std.sys.Process.self_path()?)?
+            }
+            if args.get_cloned(0)==.Some("starter") {starter(root)?;return 0}
+            if args.get_cloned(0)==.Some("mcp") {server(root)?;return 0}
+            let library="$root/Studio"
+            if args.is_empty() && sessions(library)?.is_empty() {starter(root)?}
+            let entries=sessions(library)?
+            let dir=args.get_cloned(1) ?? "$library/${entries.get_cloned(0) ?? "Starter"}"
+            if args.get_cloned(0)==.Some("score") && args.len()==3 {
+                let spec=read<Study>(args[2])?
+                let chart=electronic(spec.groove,spec.bpm,spec.swing,spec.bars)?
+                validate_chart(chart)?
+                std.sys.Fs.write_atomic("$dir/chart.json",std.json.encode(chart))?
+                return 0
+            }
+            if args.get_cloned(0)==.Some("instruments") {
+                let c=read<Chart>("$dir/chart.json")?
+                validate_chart(c)?
+                let n=(c.bars.to_f64()*11520000.0/c.bpm).to_u64()+96000
+                if n>14400000 {fail error("Limit the song to five minutes")}
+                let session=read<Session>("$dir/session.json")?
+                for id in 2..4u64 {let _=render_instrument(dir,id,c,n)?}
+                stamp_parts(dir,mut session,c,true)?
+                std.sys.Fs.write_atomic("$dir/session.json",std.json.encode(session))?
+                return 0
+            }
+            if args.get_cloned(0)==.Some("stack") {
+                let p=if args.len()>2 {read<Stack>(args[2])?} else {Stack {}}
+                render_stack(dir,p)?
+                return 0
+            }
+            if args.get_cloned(0)==.Some("midi") {
+                let data=midi(read<Chart>("$dir/chart.json")?)?
+                std.sys.Fs.write("$dir/song.mid",data)?
+                return 0
+            }
+            if args.get_cloned(0)==.Some("compose") && args.len()==3 {
+                let s=load(dir)?
+                let chart=arrange(s.bpm,0.105)
+                std.sys.Fs.write_atomic("$dir/chart.json",std.json.encode(chart))?
+                perform(dir,args[2],chart)?
+                let session=read<Session>("$dir/session.json")?
+                stamp_parts(dir,mut session,chart,false)?
+                if std.sys.Fs.exists("$dir/stack.json")? {
+                    let p=read<Stack>("$dir/stack.json")?
+                    bake_stack(dir,chart,p)?
+                    stamp_stack(dir,mut session,chart,p)?
+                }
+                std.sys.Fs.write_atomic("$dir/session.json",std.json.encode(session))?
+                return 0
+            }
+            if args.get_cloned(0)==.Some("perform") && args.len()==3 {
+                let chart=read<Chart>("$dir/chart.json")?
+                perform(dir,args[2],chart)?
+                let session=read<Session>("$dir/session.json")?
+                stamp_parts(dir,mut session,chart,false)?
+                if std.sys.Fs.exists("$dir/stack.json")? {
+                    let p=read<Stack>("$dir/stack.json")?
+                    bake_stack(dir,chart,p)?
+                    stamp_stack(dir,mut session,chart,p)?
+                }
+                std.sys.Fs.write_atomic("$dir/session.json",std.json.encode(session))?
+                return 0
+            }
+            if args.get_cloned(0)==.Some("voice") && args.len()==4 {
+                print_voice(dir,args[2],args[3])?
+                return 0
+            }
+            if args.get_cloned(0)==.Some("kick") {punch(dir)?;return 0}
+            let s=load(dir)?
+            let bytes=bounce(dir,s,0)?
+            if args.get_cloned(0)==.Some("export") && args.len()==3 {
+                std.sys.Fs.write(args[2],bytes)?
+                std.sys.Stdio.eprintln("Wrote ${bytes.len()} bytes for ${s.name}")
+                return 0
+            }
+            let device=player(bytes.view_of())?
+            if args.is_empty() || args.get_cloned(0)==.Some("open") {
+                return provide {ui.WindowHost} {desk(move dir,move s,move bytes,device,move library)?}
+            }
+            let duration=Mac.get(device,Mac.sel(c"duration"))
+            Mac.action(device,Mac.sel(c"release"))
+            std.sys.Stdio.eprintln("Ready: ${s.name} ${duration}")
+            0
+        } catch {
+            audio.Error {detail}=> {std.sys.Stdio.eprintln(detail);1},
+            std.sys.IoError {kind,path}=>{std.sys.Stdio.eprintln("${std.text.show(kind)} $path");1},
+            std.Malformed {..}=>{std.sys.Stdio.eprintln("Session text is invalid");1},
+        }
+    }
+}

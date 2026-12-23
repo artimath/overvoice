@@ -1,0 +1,135 @@
+namespace studio
+
+// A clip uses sixteenth-note steps. Timing of the downbeat is independent of
+// swing. Parts read the same song bar even when their entrance is delayed.
+@derive(std.Json,Copy)
+struct Event {
+    at:f64, key:u64, length:f64, velocity:f32, pan:f32=0.0,
+}
+@derive(std.Json)
+enum Instrument { Felt, Crack, Alloy, Wash, Grand, Tines, Mist, Opal, Reed, Sub, Kick, Snare, Hats, Ride }
+@derive(std.Json)
+struct Part {name:str, instrument:Instrument, notes:Vec<Event> = []}
+@derive(std.Json)
+struct Chart {bpm:f64, bars:u64, swing:f64, tracks:Vec<Part>}
+fn hit(mut c:Chart,part:u64,step:u64,key:u64,duration:f64,velocity:f32,late:f64=0.0,pan:f32=0.0) {
+    let time=step.to_f64()*0.25+late*c.bpm/60000.0+(if step%2==1 {c.swing*0.25} else {0.0})
+    c.tracks[part].notes.push(Event {at:time,key,length:duration,velocity,pan})
+}
+
+fn arrange(bpm:f64,swing:f64) -> Chart {
+    let c=Chart {bpm,bars:76,swing,tracks:[]}
+    let instruments:[Instrument;9]=[.Grand,.Tines,.Mist,.Opal,.Sub,.Kick,.Snare,.Hats,.Ride]
+    for title in ["Grand","Hammer","Silk","Signal","Bass","Kick","Backbeat","Hats","Air"] {
+        let index=c.tracks.len()
+        c.tracks.push(Part {name:title.clone(),instrument:instruments[index].clone()})
+    }
+    // F# minor. Open voicings give the top line room to change under a
+    // repeated rhythm. The answering phrase delays resolution by two beats.
+    let chords:[[u64;4];8]=[
+        [42,57,61,66],[38,57,62,66],[45,57,61,64],[40,56,59,64],
+        [42,57,61,66],[38,57,62,66],[35,54,59,62],[40,56,59,64]]
+    let tune:[[u64;16];8]=[
+        [0,0,73,0,0,69,66,0,0,0,69,0,0,73,0,0],
+        [74,0,0,0,0,0,69,0,0,0,66,0,0,0,0,0],
+        [0,0,73,0,0,69,64,0,0,0,69,0,0,73,0,0],
+        [71,0,0,0,0,0,68,0,0,0,64,0,0,0,0,0],
+        [0,0,73,0,0,69,66,0,0,0,69,0,0,73,0,0],
+        [74,0,0,0,0,0,78,0,0,0,76,0,74,0,0,0],
+        [71,0,0,69,0,0,66,0,0,0,62,0,0,0,66,0],
+        [68,0,0,0,0,0,71,0,0,0,76,0,0,0,0,0]]
+    for bar in 0..c.bars {
+        let base=bar*16
+        let index=if bar>=72 {if bar==72 {5u64} else if bar==73 {7u64} else {0u64}} else {bar%8}
+        let chord=chords[index]
+        let drop=(bar>=24 && bar<40)||(bar>=56 && bar<72)
+        let build=(bar>=16 && bar<24)||(bar>=48 && bar<56)
+        let rest=bar==23||bar==55||bar==39||bar==71
+        let groove=drop || (bar>=8 && bar<16) || build
+        if bar==75 {continue}
+        let piano=(!drop || bar%8<4 || bar>=64)
+        if piano {
+            let root=chord[0]
+            if !groove || bar<16 {hit(mut c,0,base,root,if bar==74 {3.6} else {1.65},0.75)}
+            for step in 0..16u64 {
+                let pattern=if index%2==0 {step==0||step==6||step==11} else {step==0||step==7||step==10}
+                if !pattern || (rest && step>=5) || (bar>=72 && step>0) {continue}
+                let length=if bar>=72 {3.7} else if step==0 {1.09} else if step==7 {0.35} else {0.68}
+                for i in 1..4u64 {
+                    let vel=(if i==3 {0.96f32} else if i==2 {0.57f32} else {0.71f32})*(if step==0 {1.0} else if step==6 || step==7 {0.67} else {0.81})
+                    let late=if step==0 {i.to_f64()*4.5} else {(4-i).to_f64()*3.5}
+                    hit(mut c,0,base+step,chord[i],length,vel,late)
+                    if i>=2 {hit(mut c,1,base+step,chord[i]+12,length*0.8,vel*0.62,late+1.8)}
+                }
+            }
+        }
+        if (bar>=4 && bar<72) && !rest {
+            for i in 1..4u64 {
+                hit(mut c,2,base,chord[i],3.68,if drop {0.78} else if build {0.57} else {0.27},12.0)
+            }
+        }
+        if drop || bar<4 || (bar>=44 && bar<48) || (build && index<4) {
+            for step in 0..16u64 {
+                let note=tune[index][step]
+                if note==0 || (rest && step>=10) {continue}
+                let k=step+1
+                while k<16 && tune[index][k]==0 {k+=1}
+                let span=std.num.min(1.18,(k-step).to_f64()*0.216)
+                let v=if step%4==0 {0.95f32} else if step%2==1 {0.64f32} else {0.82f32}
+                if drop || build {hit(mut c,3,base+step,note,span,v*(if build {0.47} else {1.0}),3.0)}
+                if !drop || bar%16>=8 {
+                    hit(mut c,0,base+step,note,span,v*0.84,7.0)
+                }
+                hit(mut c,1,base+step,note,span,v,5.0)
+            }
+        }
+        for q in 0..4u64 {
+            let pos=base+q*4
+            if rest && q>=2 {continue}
+            if groove && !(build && index>=6) {
+                hit(mut c,5,pos,36,0.85,if drop {1.0} else if build {0.58} else {0.75})
+            }
+            if drop || (bar>=8 && bar<16) || (build && index<4) {
+                let key=chord[0]-(if chord[0]>=38 {12} else {0})
+                hit(mut c,4,pos+2,key,0.425,if q%2==0 {0.94} else {0.81},3.0)
+                if q==0 || (bar%2==0 && q==2) {hit(mut c,4,pos,key,0.48,0.54)}
+                if (q==1||q==3) && drop {hit(mut c,4,pos+1,key+12,0.19,0.51,1.0)}
+            }
+            if (groove || (bar>=4 && bar<8)) && q%2==1 {
+                hit(mut c,6,pos,38,0.63,if drop {0.99} else {0.66},8.5)
+            }
+            if (groove || (bar>=4 && bar<8)) && !(build && index>=6) {
+                hit(mut c,7,pos+2,if drop {46} else {42},0.42,if q%2==0 {0.9} else {0.71},4.0,0.18)
+                if bar>=12 && (q==0 || q==2 || bar%2==1) {hit(mut c,7,pos+3,44,0.16,0.46,2.8,-0.42)}
+                if drop && bar%8>=4 {hit(mut c,7,pos+1,42,0.15,0.34,1.4,-0.1)}
+                if q==3 && bar%2==1 {hit(mut c,6,pos+3,37,0.19,0.38,4.0,-0.26)}
+            }
+            if build && index>=4 {
+                let stride=if index==4 {4u64} else if index==5 {2u64} else {1u64}
+                for j in 0..4u64 {
+                    if j%stride==0 {hit(mut c,6,pos+j,40,0.2,0.21+0.12*(index-4).to_f32()+0.04*q.to_f32(),1.0)}
+                }
+            }
+        }
+        if (bar==4 || bar==8 || bar==24 || bar==40 || bar==56 || bar==64 || bar==72) {hit(mut c,8,base,49,4.0,0.81)}
+        if build && index==4 {hit(mut c,8,base,55,14.0,0.92)}
+    }
+    c
+}
+
+fn validate_chart(c:Chart) fails {audio.Error} {
+    if c.bpm<65.0 || c.bpm>220.0 || c.bars<1 || c.bars>152 || c.tracks.len()!=9 || c.swing<0.0 || c.swing>0.48 {fail error("Invalid chart")}
+    for id in 0..c.tracks.len() {
+        let t=c.tracks[id]
+        let compatible=match t.instrument {
+            .Grand | .Felt=>id==0,.Tines=>id==1,.Mist | .Opal | .Reed=>id==2 || id==3,.Sub=>id==4,
+            .Kick=>id==5,.Snare | .Crack=>id==6,.Hats | .Alloy=>id==7,.Ride | .Wash=>id==8,
+        }
+        if !compatible {fail error("Wrong instrument for lane $id")}
+        if t.name.len()>52 || t.name.is_empty() || t.notes.len()>8192 {fail error("Invalid track")}
+        for j in 0..id {if c.tracks[j].name==t.name {fail error("Duplicate part name")}}
+        for e in t.notes {
+            if e.key>103 || e.key<24 || e.velocity>1.0 || e.velocity<0.0 || e.pan.abs()>1.0 || e.at<0.0 || e.at>=4.0*c.bars.to_f64() || e.length<=0.0 || e.length>32.0 {fail error("Invalid note on track $id")}
+        }
+    }
+}

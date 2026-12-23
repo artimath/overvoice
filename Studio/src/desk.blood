@@ -1,0 +1,136 @@
+namespace studio
+
+@derive(Copy)
+enum Msg { Next, Toggle, Stop, Tick, Skip {by:f64}, CueAt {i:u64}, Level {i:u64,delta:f32}, Mute {i:u64}, Solo {i:u64}, Reset, Save, Export, Apply, Loop }
+struct Desk {
+    library:str, modified:bool=false, dir:str, song:Session, player:u64, pcm:Vec<u8>, pos:f64=0.0, duration:f64,
+    active:bool=false, repeat:bool=false, solo:u64=0, pending:bool=false,
+    info:str="Ready", peaks:Vec<f32>,
+}
+fn cue_at(s:Desk) -> u64 {
+    let n=0u64
+    for i in 0..s.song.cues.len() {
+        if s.song.cues[i].beat*60.0/s.song.bpm<=s.pos {n=i}
+    }
+    n
+}
+fn jump(mut s:Desk,t:f64) needs {Mac} {
+    s.pos=std.num.clamp(t,0.0,s.duration-0.001)
+    Mac.set(s.player,Mac.sel(c"setCurrentTime:"),s.pos)
+}
+fn apply(mut s:Desk) needs {Mac,std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let bytes=bounce(s.dir,s.song,s.solo)?
+    let next=player(bytes.view_of())?
+    let current=Mac.get(s.player,Mac.sel(c"currentTime"))
+    Mac.action(s.player,Mac.sel(c"stop"))
+    Mac.action(s.player,Mac.sel(c"release"))
+    s.pcm=move bytes
+    s.player=next
+    jump(mut s,current)
+    if s.active {s.active=Mac.flag(s.player,Mac.sel(c"play"))}
+    s.pending=false
+    s.info=if s.solo==0 {"Mix updated"} else {"Solo active"}
+}
+fn act(mut s:Desk,msg:Msg,mut cmds:ui.Cmds<Msg>) needs {Mac,std.sys.Fs} fails {audio.Error,std.sys.IoError,std.Malformed} {
+    let dir=s.dir.clone()
+    match msg {
+        .Next=>{
+            let entries=sessions(s.library)?
+            if entries.is_empty() {fail error("No sessions in the Studio folder")}
+            let next=0u64
+            for i in 0..entries.len() {
+                if "${s.library}/${entries[i]}"==dir {next=(i+1)%entries.len()}
+            }
+            let path="${s.library}/${entries[next]}"
+            open_song(mut s,path)?
+        },
+        .Toggle=>{
+            if s.active {Mac.action(s.player,Mac.sel(c"pause"));s.active=false}
+            else {
+                if s.pending {apply(mut s)?}
+                s.active=Mac.flag(s.player,Mac.sel(c"play"))
+                if s.active {cmds.after(std.time.nanos(60000000),.Tick)}
+                else {fail error("Playback failed")}
+            }
+        },
+        .Stop=>{s.active=false;Mac.action(s.player,Mac.sel(c"pause"));jump(mut s,0.0)},
+        .Skip {by}=>{let to=s.pos+by;jump(mut s,to)},
+        .CueAt {i}=>{let to=s.song.cues[i].beat*60.0/s.song.bpm;jump(mut s,to)},
+        .Loop=>s.repeat=!s.repeat,
+        .Tick=>{
+            if s.active {
+                let prev=cue_at(s)
+                s.pos=Mac.get(s.player,Mac.sel(c"currentTime"))
+                s.active=Mac.flag(s.player,Mac.sel(c"isPlaying"))
+                if s.repeat && (prev!=cue_at(s) || !s.active) {
+                    let to=s.song.cues[prev].beat*60.0/s.song.bpm
+                    jump(mut s,to)
+                    if !s.active {s.active=Mac.flag(s.player,Mac.sel(c"play"))}
+                }
+                if s.active {cmds.after(std.time.nanos(60000000),.Tick)} else {jump(mut s,0.0)}
+            }
+        },
+        .Level {i,delta}=>{s.song.lanes[i].db=std.num.clamp(s.song.lanes[i].db+delta,-96.0,18.0);s.pending=true;s.modified=true},
+        .Mute {i}=>{s.song.lanes[i].mute=!s.song.lanes[i].mute;s.pending=true;s.modified=true},
+        .Solo {i}=>{s.solo=if s.solo==i+1 {0} else {i+1};s.pending=true},
+        .Reset=>{s.modified=false;open_song(mut s,dir)?},
+        .Apply=>apply(mut s)?,
+        .Save=>{
+            if s.pending {apply(mut s)?}
+            std.sys.Fs.write_atomic("$dir/session.json",std.json.encode(s.song))?
+            s.modified=false
+            s.info="Session saved"
+        },
+        .Export=>{
+            if s.pending {apply(mut s)?}
+            let file=if s.solo==0 {"Bounce.wav"} else {"Solo.wav"}
+            std.sys.Fs.write("$dir/$file",s.pcm)?
+            s.info="Wrote $file"
+        },
+    }
+}
+fn overview(dir:str,s:Session) -> Vec<f32> needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let result:Vec<f32> = Vec.new()
+    for lane in s.lanes {
+        let audio_data=track(dir,lane.file)?
+        let n=audio_data.frames()
+        for index in 0..s.cues.len() {
+            let first=(s.cues[index].beat*2880000.0/s.bpm).to_u64()
+            let last=if index+1<s.cues.len() {(s.cues[index+1].beat*2880000.0/s.bpm).to_u64()} else {n}
+            if first>=last || last>n {fail error("Section outside song")}
+            for j in 0..6u64 {
+                let peak:f32=0.0
+                let i=first+(last-first)*j/6
+                while i<first+(last-first)*(j+1)/6 {
+                    peak=std.num.max(peak,audio_data.samples[i*2].abs())
+                    i+=24
+                }
+                result.push(peak)
+            }
+        }
+    }
+    result
+}
+fn desk(move dir:str,move song:Session,move bytes:Vec<u8>,device:u64,move library:str) -> u8 needs {ui.WindowHost,Mac,std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let peaks=overview(dir,song)?
+    let s=Desk {library:move library,dir:move dir,song:move song,player:device,pcm:move bytes,peaks:move peaks,duration:Mac.get(device,Mac.sel(c"duration"))}
+    let runner=ui.app.Runner.open<u64,Msg>()
+    defer runner.close()
+    while runner.next(mut s,
+        |_s:Desk,mut sh:ui.app.Shell<u64,Msg>| {
+            let frame=ui.app.WindowKind.Standard {initial_size:ui.app.Size {w:1180.0,h:778.0},min:.Some(ui.app.Size {w:980.0,h:580.0})}
+            sh.window_with(1,"Overvoice Studio",ui.app.WindowSpec {kind:move frame,theme:.Dark})
+        },
+        |_id:u64,state:Desk,mut v:ui.View<Msg>| {draw(state,mut v)},
+        |mut state:Desk,move msg:Msg,mut cmds:ui.Cmds<Msg>| {
+            act(mut state,msg,mut cmds) catch {
+                audio.Error {detail}=>state.info=move detail,
+                std.sys.IoError {kind,..}=>state.info=std.text.show(kind),
+                std.Malformed {..}=>state.info="Invalid session",
+            }
+        }
+    ) {if runner.has_open_error(1) {break}}
+    Mac.action(s.player,Mac.sel(c"stop"))
+    Mac.action(s.player,Mac.sel(c"release"))
+    if runner.has_open_error(1) {2} else {0}
+}

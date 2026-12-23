@@ -1,0 +1,110 @@
+namespace studio
+
+@derive(std.Json)
+pub struct Lane { source:Option<Print> = .None, name:str, file:str, db:f32, vocal:bool=false, mute:bool=false, ride:Vec<Ride> = [] }
+@derive(std.Json)
+pub struct Cue { name:str, beat:f64 }
+@derive(std.Json)
+pub struct Session {
+    name:str, bpm:f64, lanes:Vec<Lane>, cues:Vec<Cue>,
+    finish:Option<Finish>,
+    drive:f32=3.0, ceiling:f32=-2.5, width:f32=1.05, bass:f32=-0.5, air:f32=1.0,
+}
+@derive(std.Json)
+pub struct Cut { file:str, start:f64, end:f64, at:f64, level:f32, amount:f32=0.0 }
+@derive(std.Json)
+pub struct Edit { clips:Vec<Cut>, send:f32=0.12 }
+
+fn error(detail:str) -> audio.Error { audio.Error {detail:detail.clone()} }
+fn valid_file(file:str) -> bool {file.ends_with(".wav") && !file.contains("/") && !file.contains("..")}
+fn read<T:std.Json>(path:str) -> T needs {std.sys.Fs} fails {audio.Error,std.sys.IoError,std.Malformed} {
+    let raw=std.sys.Fs.read_text(path)?
+    std.json.decode<T>(raw) catch {err=>fail error(err.format())}
+}
+fn load(dir:str) -> Session needs {std.sys.Fs} fails {audio.Error,std.sys.IoError,std.Malformed} {
+    let s=read<Session>("$dir/session.json")?
+    if s.cues.is_empty() || s.cues.len()>48 || s.cues[0].beat!=0.0 {fail error("Supply 1 to 48 sections starting at beat zero")}
+    let last:f64= -1.0
+    for cue in s.cues {
+        if cue.beat<=last || cue.beat>4096.0 {fail error("Invalid section order")}
+        last=cue.beat
+    }
+    if s.lanes.is_empty() || s.lanes.len()>32 || s.bpm<40.0 || s.bpm>240.0 || s.ceiling > -0.1 || s.ceiling < -12.0 ||
+        s.drive.abs()>18.0 || s.width<0.0 || s.width>1.6 || s.bass.abs()>9.0 || s.air.abs()>9.0 {fail error("Invalid mix settings")}
+    for lane in s.lanes {
+        if !valid_file(lane.file) || lane.db < -96.0 || lane.db > 18.0 {fail error("Invalid lane: ${lane.name}")}
+    }
+    check_prints(dir,s)?
+    s
+}
+fn db(x:f32) -> f32 { audio.fast_exp2(x/6.020599913) }
+fn track(dir:str,file:str,source:Option<Print> = .None) -> audio.Buffer needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let path="$dir/$file"
+    let info=std.sys.Fs.lstat(path)?
+    if !(info.kind is .File) || info.len>120000000 {fail error("Expected a local WAV up to 120 MB")}
+    let data=std.sys.Fs.read(path)?
+    if source is .Some(print) {
+        if digest(data.view_of())!=print.audio_hash {fail error("Stale or replaced print: $file")}
+    }
+    let a=audio.decode_wav(data.view_of())?
+    if a.sample_rate!=48000 || a.frames()==0 || a.frames()>14400000 || !a.all_finite() {fail error("Expected 48 kHz audio up to five minutes")}
+    a
+}
+fn print_voice(dir:str,edit:str,inbox:str) needs {std.sys.Fs} fails {audio.Error,std.sys.IoError,std.Malformed} {
+    let s=load(dir)?
+    let recipe=read<Edit>(edit)?
+    let n=track(dir,s.lanes[0].file)?.frames()
+    let out=audio.Buffer.silent(48000,n)
+    for c in recipe.clips {
+        if !valid_file(c.file) || c.start<0.0 || c.at<0.0 || c.end<=c.start || c.level<0.0 || c.level>2.0 {fail error("Invalid vocal cut")}
+        let a=track(inbox,c.file)?
+        let start=(c.start*48000.0+0.5).to_u64()
+        let end=(c.end*48000.0+0.5).to_u64()
+        let at=(c.at*2880000.0/s.bpm+0.5).to_u64()
+        if end>a.frames() || end<=start || at>n || end-start>n-at {fail error("Out of range vocal")}
+        if c.amount<0.0 || c.amount>1.0 {fail error("Vocal correction must be between zero and one")}
+        let count=end-start
+        let mono:Vec<f32> = Vec.filled(count,0.0)
+        for i in 0..count {mono[i]=a.samples[(start+i)*2]}
+        let tuned=if c.amount>0.0 {correct(mono.view_of(),c.amount)?} else {move mono}
+        for i in 0..end-start {
+            let fade=std.num.min(1.0f32,std.num.min(i.to_f32()/310.0,(end-start-i-1).to_f32()/510.0))
+            let x=tuned[i]*c.level*fade
+            out.samples[(at+i)*2]+=x
+            out.samples[(at+i)*2+1]+=x
+        }
+    }
+    let mem:Vec<f32> = Vec.filled(262156,0.0)
+    if overvoice.vocal_bus(mut out.samples,mut mem,0,s.bpm.to_f32(),recipe.send)!=0 {fail error("Vocal strip failed")}
+    std.sys.Fs.write_atomic("$dir/voice.wav",audio.encode_wav_i24(out)?.view_of())?
+}
+fn bounce(dir:str,s:Session,solo:u64) -> Vec<u8> needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let n=track(dir,s.lanes[0].file)?.frames()
+    let output=audio.Buffer.silent(48000,n)
+    let voice=audio.Buffer.silent(48000,n)
+    for j in 0..s.lanes.len() {
+        let lane=s.lanes[j]
+        if (solo==0 && lane.mute) || (solo!=0 && solo!=j+1) {continue}
+        let a=track(dir,lane.file,lane.source)?
+        if a.frames()!=n {fail error("Stem length mismatch: ${lane.name}")}
+        if lane.vocal {ride(mut voice.samples,a.samples.view_of(),lane,s.bpm)?}
+        else {ride(mut output.samples,a.samples.view_of(),lane,s.bpm)?}
+    }
+    let env:f32=0.0
+    for i in 0..n {
+        let k=i*2
+        let x=std.num.min(1.0f32,(voice.samples[k].abs()+voice.samples[k+1].abs())*2.1)
+        env+=(x-env)*(if x>env {0.006} else {0.00016})
+        for j in k..k+2 {output.samples[j]=output.samples[j]*(1.0-0.37*env)+voice.samples[j]}
+    }
+    if s.finish is .Some(strip) {polish(mut output.samples,strip)?}
+    let state:[f32;12]=[0.0;12]
+    if overvoice.bus(mut output.samples,mut state,db(s.bass),db(s.air),s.width,db(s.drive))!=0 {fail error("Master bus failed")}
+    for i in 0..288 {output.samples.push(0.0)}
+    state=[1.0;12]
+    if overvoice.limit(mut output.samples,n.to_u32(),mut state,db(s.ceiling))!=0 {fail error("Limiter failed")}
+    output.samples.truncate(2*n)
+    if !output.all_finite() {fail error("Invalid output")}
+    if s.finish is .Some(_) {verify_ceiling(mut output.samples,s.ceiling)}
+    audio.encode_wav_i24(output)?
+}

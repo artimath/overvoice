@@ -1,0 +1,106 @@
+namespace overvoice
+
+// Each slot owns a stereo delay and independent crossover state. Only the
+// selected band enters the effect. Its residual is added back to the dry bus.
+priv fn effect(mut fx:Rack,mut mem:[f32],p:[f32],n:u64,j:u64,left:f32,right:f32,sr:f32,depth:f32) -> (f32,f32) {
+    let k=672+j*8
+    let kind=idx(p[k],13)
+    let wet=clip(p[k+1]+depth)
+    if kind==0 || wet==0.0 {return (left,right)}
+    let time=p[k+2]
+    let tone=p[k+3]
+    let fb=clip(p[k+4])
+    let split=idx(p[k+6],5)
+    let cut=0.001+0.24*p[k+7]*p[k+7]
+    let samples:[f32;2]=[left,right]
+    let target=if left.abs()>right.abs() {left.abs()} else {right.abs()}
+    fx.level=mix(fx.level,target,if target>fx.level {0.06} else {0.00045})
+    fx.ph=wrap(fx.ph+(0.05+time*time*(if kind==11 {800.0} else {8.0}))/sr)
+    for side in 0..2u64 {
+        let x=samples[side]
+        fx.lp[side]=mix(fx.lp[side],x,cut)
+        fx.hp[side]=mix(fx.hp[side],x,clip(cut*5.0))
+        let input=match split {
+            1=>fx.lp[side],2=>x-fx.lp[side],3=>fx.hp[side]-fx.lp[side],
+            4=>(left+right)*0.5,5=>x-(left+right)*0.5,_=>x
+        }
+        let o=(j*2+side)*DELAY
+        let head=n%DELAY
+        let q=side*6
+        let phase=fx.ph+0.25*side.to_f32()
+        let mod=0.5+0.5*sine(phase)
+        let delay=match kind {
+            2=>sr*(0.005+1.25*time)*(1.0-tone*0.25*side.to_f32()),
+            3=>sr*(0.024+0.061*time+0.012*side.to_f32()),
+            4=>sr*(0.009+tone*mod*0.019),
+            5=>sr*(0.0004+tone*mod*0.004),_=>1.0
+        }
+        let d=audio.clamp_f32(delay,1.0,131069.0)
+        let tail=(head+DELAY-d.to_u64())%DELAY
+        let back=mix(mem[o+tail],mem[o+(tail+DELAY-1)%DELAY],d-d.floor())
+        let y=input
+        if kind==1 {
+            y=sat(input*(1.0+36.0*time)+(tone-0.5)*fb)-sat((tone-0.5)*fb)
+        } else if kind>=2 && kind<=5 {
+            if kind==3 {
+                let b=mem[o+(head+DELAY-idx(d*0.713,DELAY-1))%DELAY]
+                let c=mem[o+(head+DELAY-idx(d*0.419,DELAY-1))%DELAY]
+                // Sum of absolute tap weights is one. Even perfectly aligned
+                // reflections must lose energy at maximum feedback.
+                let tap=0.48*back+0.29*b-0.23*c
+                fx.poles[q]=mix(fx.poles[q],tap,0.12+tone*0.8)
+                mem[o+head]=sat(input+fx.poles[q]*(0.45+fb*0.41))
+                y=tap
+            } else {
+                mem[o+head]=sat(input+back*fb*0.76)
+                y=if kind==2 {back} else {input*0.5+back*0.7}
+            }
+        } else if kind==6 {
+            let c=0.04+mod*tone*0.9
+            for h in q..q+6 {
+                let a=fx.poles[h]-c*y
+                fx.poles[h]=y+c*a
+                y=a
+            }
+            y=0.5*(input+y)
+        } else if kind==7 {
+            let threshold=0.025+time*0.55
+            let gain=if fx.level>threshold {threshold/fx.level} else {1.0}
+            y=input*mix(1.0,gain,tone)*(1.0+fb*4.0)
+        } else if kind==8 {
+            y=input+fx.lp[side]*(time-0.5)*3.0+(x-fx.hp[side])*(tone-0.5)*3.0
+        } else if kind==9 {
+            fx.poles[q]=mix(fx.poles[q],input,0.005+time*time*0.9)
+            y=mix(fx.poles[q],input-fx.poles[q],tone)
+        } else if kind==10 {
+            y=(input+mem[o+(head+DELAY-idx(sr*(0.003+tone*0.023)*mod,DELAY-1)-1)%DELAY]
+                +mem[o+(head+DELAY-idx(sr*(0.008+tone*0.015)*(1.0-mod),DELAY-1)-1)%DELAY])/2.0
+            mem[o+head]=input
+        } else if kind==11 {
+            // Two allpass cascades approximate quadrature for single-sideband shift.
+            let a=input
+            let b=fx.poles[q+4]
+            fx.poles[q+4]=input
+            let coefficients:[f32;4]=[0.0417,0.806,0.3695,0.962]
+            for h in 0..4u64 {
+                let z=if h<2 {a} else {b}
+                let out=fx.poles[q+h]-z*coefficients[h]
+                fx.poles[q+h]=z+out*coefficients[h]
+                if h<2 {a=out} else {b=out}
+            }
+            y=a*sine(fx.ph+0.25)+b*sine(fx.ph)*(if tone<0.5 {-1.0} else {1.0})
+        } else if kind==12 {
+            mem[o+head]=input
+            y=0.0
+            for h in 0..64u64 {
+                let lag=idx(h.to_f32()*(1.0+time*46.0),DELAY-1)
+                y+=mem[o+(head+DELAY-lag)%DELAY]*p[960+h]
+            }
+            y*=0.2+tone*1.8
+        } else {
+            y=((left+right)*0.5+(input-(left+right)*0.5)*tone*2.0)*time*2.0
+        }
+        samples[side]=audio.clamp_f32(x+(y-input)*wet,-8.0,8.0)
+    }
+    (samples[0],samples[1])
+}

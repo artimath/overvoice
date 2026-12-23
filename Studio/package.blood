@@ -1,0 +1,15 @@
+Package {
+    name: "studio"
+    entry: "studio.main"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["objc_getClass","sel_registerName","objc_msgSend","AVAudioPlayer","NSData","alloc","initWithData:error:","dataWithBytes:length:","prepareToPlay","release","play","pause","stop","isPlaying","duration","currentTime","setCurrentTime:","setVolume:","objc_autoreleasePoolPush","objc_autoreleasePoolPop"]
+        macos: Link { frameworks: ["AVFoundation","Foundation"] }
+    }
+    deps: [
+        Dep { name: "overvoice", source: .Path { path: ".." }, allow_ffi: true, caps: [.Fs] }
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

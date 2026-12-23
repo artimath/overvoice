@@ -1,0 +1,33 @@
+namespace studio
+
+// Move only stable, voiced regions toward the nearest semitone. Unvoiced
+// frames and doubtful transitions stay dry in the overlap-add synthesizer.
+fn correct(x:[f32],amount:f32) -> Vec<f32> fails {audio.Error} {
+    let count=(x.len()+239)/240
+    let rows:Vec<f32> = Vec.filled(count*4,0.0)
+    if overvoice.pitch(x,mut rows)!=0 {fail error("Use a mono vocal cut from 40 ms to 30 seconds")}
+    let target:Vec<f32> = Vec.filled(count,0.0)
+    let gain:f32=1.0
+    for i in 0..count {
+        let hz=rows[i*4]
+        if hz<65.0 || rows[i*4+1]<0.72 {gain=1.0;continue}
+        let center:f32=0.0
+        let valid=0u64
+        for k in std.num.max(i,6u64)-6..std.num.min(count,i+7) {
+            if rows[k*4+1]>0.7 && (rows[k*4]-hz).abs()<hz*0.095 {center+=rows[k*4];valid+=1}
+        }
+        if valid<7 {continue}
+        center/=valid.to_f32()
+        let closest:f32=0.0
+        for midi in 30..85u64 {
+            let f=440.0*audio.fast_exp2((midi.to_f32()-69.0)/12.0)
+            if (center-f).abs()<(center-closest).abs() {closest=f}
+        }
+        gain+=(closest/center-gain)*0.11
+        target[i]=hz*gain
+    }
+    let output:Vec<f32> = Vec.filled(x.len(),0.0)
+    let weight:Vec<f32> = Vec.filled(x.len(),0.0)
+    if overvoice.tune(x,rows.view_of(),target.view_of(),mut output,mut weight,amount)!=0 {fail error("Vocal correction failed")}
+    output
+}

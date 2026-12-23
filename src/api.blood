@@ -1,0 +1,64 @@
+namespace overvoice
+
+@export("ov_size")
+pub fn ov_size() -> u64 {std.mem.size_of<Synth>()}
+
+@export("ov_init")
+pub fn ov_init(address:u64) {
+    provide {std.Unsafe} {std.ffi.MutPtr<Synth>.from_raw(address).write(Synth {})}
+}
+
+@export("ov_note")
+pub fn ov_note(address:u64,key:u32,velocity:f32,mode:u32,arp:u32) {
+    if key>127 {return}
+    let s=provide {std.Unsafe} {std.ffi.MutPtr<Synth>.from_raw(address).read()}
+    s.down[key.to_u64()]=clip(velocity)
+    if arp<2 || velocity<=0.0 {note(mut s,key,clip(velocity),mode>0,mode>1)}
+    provide {std.Unsafe} {std.ffi.MutPtr<Synth>.from_raw(address).write(s)}
+}
+
+@export("ov_render")
+pub fn ov_render(address:u64,p:[f32],bank:[f32],mut mem:[f32],mut out:[f32],sr:f32) -> i32 {
+    if p.len()<1536 || bank.len()<STORE || mem.len()<24*DELAY || sr<22050.0 || sr>192000.0 {return -1}
+    let s=provide {std.Unsafe} {std.ffi.MutPtr<Synth>.from_raw(address).read()}
+    let count=out.len()/2
+    let pos=0u64
+    while pos<count {
+        let end=std.num.clamp(pos+16,0,count)
+        let dt=(end-pos).to_f32()/sr
+        sequence(mut s,p,dt)
+        let lfo=lfos(mut s,p,dt)
+        let dry:[f32;32]=[0.0;32]
+        let direct:[f32;32]=[0.0;32]
+        let fxmod:[f32;12]=[0.0;12]
+        for j in 0..VOICES {
+            if !s.voices[j].active {continue}
+            let m=modulation(s.voices[j],p,lfo)
+            for k in 0..12u64 {fxmod[k]=m[32+k]}
+            for i in 0..end-pos {
+                let (l,r,a,b)=voice_sample(mut s.voices[j],p,bank,m,sr)
+                dry[i*2]+=l;dry[i*2+1]+=r
+                direct[i*2]+=a;direct[i*2+1]+=b
+            }
+        }
+        for i in 0..end-pos {
+            let l:[f32;3]=[dry[2*i],dry[2*i]*p[136],dry[2*i]*p[137]]
+            let r:[f32;3]=[dry[2*i+1],dry[2*i+1]*p[136],dry[2*i+1]*p[137]]
+            for k in 0..12u64 {
+                if p[672+k*8]==0.0 {continue}
+                let channel=idx(p[677+k*8],2)
+                let (a,b)=effect(mut s.rack[k],mut mem,p,s.clock,k,l[channel],r[channel],sr,fxmod[k])
+                l[channel]=a;r[channel]=b
+            }
+            let level=p[0]*(1.0-clip(p[925]))*1.45
+            let (dl,dr)=drums(mut s,p,bank,sr)
+            let k=2*(pos+i)
+            out[k]=sat((l[0]+l[1]+l[2]+direct[i*2])*level+dl*p[0])*0.91
+            out[k+1]=sat((r[0]+r[1]+r[2]+direct[i*2+1])*level+dr*p[0])*0.91
+            s.clock+=1
+        }
+        pos=end
+    }
+    provide {std.Unsafe} {std.ffi.MutPtr<Synth>.from_raw(address).write(s)}
+    0
+}

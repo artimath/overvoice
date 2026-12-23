@@ -1,0 +1,109 @@
+namespace studio
+
+// Band-limited ramp. Remove the discontinuity at the wrap on both sides of
+// the sample boundary before we stack the voices.
+fn ramp(t:f32,dt:f32) -> f32 {
+    let v=2.0*t-1.0
+    if t<dt {let a=1.0-t/dt;return v+a*a}
+    if t>1.0-dt {let a=1.0+(t-1.0)/dt;return v-a*a}
+    v
+}
+@derive(std.Json)
+struct Stack {spread:f32=1.0,width:f32=0.93,drive:f32=1.2,release:f32=0.17}
+fn layer(mut out:[f32],e:Event,kind:u64,bpm:f64,patch:Stack) {
+    let start=(e.at*2880000.0/bpm+0.5).to_u64()
+    let gate=(e.length*2880000.0/bpm).to_u64()
+    let root=440.0f32*audio.fast_exp2((e.key.to_f32()-69.0)/12.0)
+    let octave=kind==1 || kind==2
+    let f=if octave {root*2.0} else {root}
+    let amount=if kind==0 {1.0f32} else if kind==1 {0.53f32} else if kind==2 {0.34f32} else {0.82f32}
+    let voices=if kind==0 {7u64} else if kind==1 {5u64} else if kind==2 {3u64} else {9u64}
+    let cents:[f32;9]=[0.0,-4.8,4.4,10.7,-11.4,-19.1,18.3,-26.2,25.1]
+    let stereo:[f32;9]=[0.0,-0.54,0.54,-0.88,0.88,-0.98,0.98,0.65,-0.65]
+    let phase:[f32;9]=[0.0;9]
+    let step:[f32;9]=[0.0;9]
+    let l:[f32;9]=[0.0;9]
+    let r:[f32;9]=[0.0;9]
+    let seed=1u64+e.key*29761+start*997+kind*3917
+    for u in 0..voices {
+        phase[u]=if u==0 {0.13} else {0.5+0.499*audio.rng_bipolar(mut seed)}
+        step[u]=f/48000.0*audio.fast_exp2(cents[u]*amount*patch.spread/1200.0)
+        let width=patch.width*stereo[u]
+        let gain=if u==0 {0.59f32} else if u>4 {0.18f32} else {0.25f32}
+        l[u]=(1.0-width).sqrt()*gain
+        r[u]=(1.0+width).sqrt()*gain
+    }
+    let release=if kind==2 {0.046f32} else {patch.release}
+    let tail=(release*48000.0).to_u64()
+    let hi:[f32;2]=[0.0;2]
+    let lo:[f32;2]=[0.0;2]
+    let attack=match kind {0=>37.0f32,1=>129.0f32,2=>550.0f32,_=>360.0f32}
+    let cutoff=match kind {0=>0.31f32,1=>0.49f32,2=>0.69f32,_=>0.54f32}
+    let highpass=match kind {0=>0.029f32,1=>0.119f32,2=>0.17f32,_=>0.064f32}
+    for k in 0..std.num.min(gate+tail,out.len()/2-start) {
+        let t=k.to_f32()/48000.0
+        let edge=if k<gate {1.0f32} else {audio.fast_exp2(-8.0*(k-gate).to_f32()/tail.to_f32())}
+        let beat=(start+k).to_f64()*bpm/2880000.0
+        let pos=(beat-beat.floor()).to_f32()
+        let pump=1.0-(if kind==0 {0.91} else {0.55})*audio.fast_exp2(-6.1*pos)
+        let env=std.num.min(1.0f32,attack*t)*edge*e.velocity*pump
+        let pluck=audio.fast_exp2(-t*(if kind==2 {22.0} else {9.0}))
+        let gate_gain=if kind==2 {pluck} else if kind==0 {0.91+0.09*pluck} else {0.62+0.38*pluck}
+        let pair:[f32;2]=[0.0,0.0]
+        for u in 0..voices {
+            let x=ramp(phase[u],step[u])
+            pair[0]+=x*l[u]
+            pair[1]+=x*r[u]
+            phase[u]+=step[u]
+            if phase[u]>=1.0 {phase[u]-=1.0}
+        }
+        for j in 0..2u64 {
+            lo[j]+=(pair[j]-lo[j])*highpass
+            hi[j]+=(pair[j]-lo[j]-hi[j])*(cutoff+0.23*pluck)
+            out[2*(start+k)+j]+=sat_soft(hi[j]*patch.drive)*env*gate_gain
+        }
+    }
+}
+fn render_stack(dir:str,patch:Stack) needs {std.sys.Fs} fails {audio.Error,std.sys.IoError,std.Malformed} {
+    let c=read<Chart>("$dir/chart.json")?
+    validate_chart(c)?
+    let s=read<Session>("$dir/session.json")?
+    if s.bpm!=c.bpm {fail error("Score and session tempo differ")}
+    bake_stack(dir,c,patch)?
+    stamp_stack(dir,mut s,c,patch)?
+    std.sys.Fs.write_atomic("$dir/session.json",std.json.encode(s))?
+}
+fn bake_stack(dir:str,c:Chart,patch:Stack) needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    if patch.spread<0.0 || patch.spread>2.0 || patch.width<0.0 || patch.width>1.0 ||
+       patch.drive<0.25 || patch.drive>3.0 || patch.release<0.02 || patch.release>0.5 {fail error("Invalid unison settings")}
+    let n=(c.bars.to_f64()*11520000.0/c.bpm).to_u64()+96000
+    if n>14400000 {fail error("Limit the score to five minutes")}
+    for k in 0..4u64 {
+        let buffer=audio.Buffer.silent(48000,n)
+        let source=match k {0=>2u64,1=>3u64,2=>0u64,_=>3u64}
+        for e in c.tracks[source].notes {
+            if k==2 && (e.key<60 || e.key>74) {continue}
+            layer(mut buffer.samples,e,k,c.bpm,patch)
+        }
+        // Short first reflections on the keyboard and a darker, cross-fed
+        // dotted-eighth return behind the octave. Keep the main lead dry.
+        let delay=if k==1 {(2160000.0/c.bpm).to_u64()} else {1504u64}
+        let damp:[f32;2]=[0.0;2]
+        let peak:f32=0.0
+        for i in 0..n {
+            for j in 0..2u64 {
+                let loc=2*i+j
+                if i>=delay+413 && k!=3 {
+                    let src=buffer.samples[2*(i-delay-413*j)+1-j]
+                    damp[j]+=(src-damp[j])*0.32
+                    buffer.samples[loc]+=damp[j]*(if k==1 {0.33} else {0.18})
+                }
+                peak=std.num.max(peak,buffer.samples[loc].abs())
+            }
+        }
+        let g=0.78/std.num.max(0.1f32,peak)
+        for i in 0..buffer.samples.len() {buffer.samples[i]*=g}
+        write_print("$dir/stack$k.wav",buffer)?
+    }
+    std.sys.Fs.write_atomic("$dir/stack.json",std.json.encode(patch))?
+}

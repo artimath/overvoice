@@ -1,0 +1,57 @@
+namespace studio
+
+fn sessions(root:str) -> Vec<str> needs {std.sys.Fs} fails {std.sys.IoError} {
+    let names:Vec<str> = []
+    if !std.sys.Fs.exists(root)? {return names}
+    for entry in std.sys.Fs.list(root)? {
+        if entry.hidden || entry.kind is .File {continue}
+        if std.sys.Fs.exists("$root/${entry.name}/session.json")? {names.push(entry.name.clone())}
+    }
+    names.sort()
+    names
+}
+
+fn open_song(mut s:Desk,dir:str) needs {std.sys.Fs,Mac} fails {std.sys.IoError,std.Malformed,audio.Error} {
+    if s.modified {fail error("Save or revert changes before switching songs")}
+    let song=load(dir)?
+    let peaks=overview(dir,song)?
+    let bytes=bounce(dir,song,0)?
+    let p=player(bytes.view_of())?
+    Mac.action(s.player,Mac.sel(c"stop"))
+    Mac.action(s.player,Mac.sel(c"release"))
+    s.player=p
+    s.song=move song
+    s.pcm=move bytes
+    s.peaks=move peaks
+    s.pos=0.0
+    s.active=false
+    s.pending=false
+    s.solo=0
+    s.repeat=false
+    s.duration=Mac.get(p,Mac.sel(c"duration"))
+    s.dir=dir.clone()
+    s.info="Ready"
+}
+
+fn starter(root:str) needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let song=electronic(.House,128.0,0.105,8)?
+    let _=start_song(root,"Starter",song,.Some(Stack {}),.Some(Finish {}))?
+}
+fn prepare_bank(root:str,exe:str) needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    if std.sys.Fs.exists("$root/Bank")? {return}
+    let folder=std.path.parent(exe) catch {_=>fail error("No executable directory")}
+    let src="$folder/../Resources/Bank"
+    if !std.sys.Fs.exists(src)? {fail error("Build the app to install its sample bank")}
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.create_dir_mode("$root/.Bank",448)?
+    let installed=false
+    defer {if !installed {let _=try std.sys.Fs.remove_tree("$root/.Bank")}}
+    for f in std.sys.Fs.list(src)? {
+        if f.kind is .File && valid_file(f.name) {
+            let data=std.sys.Fs.read("$src/${f.name}")?
+            std.sys.Fs.write("$root/.Bank/${f.name}",data)?
+        }
+    }
+    std.sys.Fs.rename("$root/.Bank","$root/Bank")?
+    installed=true
+}

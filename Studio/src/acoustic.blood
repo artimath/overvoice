@@ -1,0 +1,108 @@
+namespace studio
+
+// Hammer against three imperfectly tuned strings. Each partial has its
+// own decay and stiffness. A low strike favours the body over the hammer.
+fn strings(mut x:[f32],e:Event,beat:f64) {
+    let f=440.0f32*audio.fast_exp2((e.key.to_f32()-69.0)/12.0)
+    let start=(e.at*beat+0.5).to_u64()
+    let gate=(e.length*beat).to_u64()
+    let n=std.num.min(x.len()/2-start,gate+16500)
+    let seed=start*5489+e.key*917+7
+    let pan=std.num.clamp(e.pan+(e.key.to_f32()-58.0)*0.014,-0.65f32,0.65f32)
+    let energy=e.velocity*(0.38+0.62*e.velocity)
+    let gain_l=energy*(1.0-pan).sqrt()
+    let gain_r=energy*(1.0+pan).sqrt()
+    let modes:[f32;16]=[0.66,0.46,0.31,0.155,0.126,0.047,0.078,0.039,0.028,0.016,0.021,0.019,0.015,0.011,0.009,0.003]
+    for j in 0..16u64 {
+        let h=(j+1).to_f32()
+        let hz=f*h*(1.0+0.000094*(h*h-1.0)).sqrt()
+        if hz>16300.0 {break}
+        let tone=modes[j]*audio.fast_exp2(-0.18*(1.0-e.velocity)*h)
+        let attack=360.0+51.0*h
+        let rate=0.78+0.0012*hz+0.33*h
+        let p=0.04*audio.rng_bipolar(mut seed)+0.17*h
+        let delta=0.44+0.00063*hz
+        for k in 0..n {
+            let t=k.to_f32()/48000.0
+            let release=if k<=gate {1.0f32} else {audio.fast_exp2(-0.00068*(k-gate).to_f32())}
+            let a=tone*std.num.min(1.0f32,t*attack)*audio.fast_exp2(-rate*t)*release
+            let phase=hz*t+p
+            let center=0.59*sin01(phase)
+            x[2*(start+k)]+=gain_l*a*(center+0.41*sin01(phase+t*delta))
+            x[2*(start+k)+1]+=gain_r*a*(center+0.41*sin01(phase-t*delta*0.94))
+        }
+    }
+    let lo:f32=0.0
+    for k in 0..std.num.min(n,4800u64) {
+        let t=k.to_f32()/48000.0
+        lo+=0.45*(audio.rng_bipolar(mut seed)-lo)
+        let thunk=(0.105*lo+0.058*sin01(193.0*t))*audio.fast_exp2(-97.0*t)*std.num.min(1.0f32,t*2200.0)
+        x[2*(start+k)]+=gain_l*thunk
+        x[2*(start+k)+1]+=gain_r*thunk
+    }
+}
+fn metal(mut x:[f32],e:Event,beat:f64,role:Instrument) {
+    let start=(e.at*beat+0.5).to_u64()
+    let snare=role is .Crack
+    let wash=role is .Wash
+    let rise=wash && e.key==55
+    let open=e.key==46
+    let decay=if wash {1.95f32} else if e.key==38 {12.0} else if snare {27.0} else if open {14.5} else if e.key==44 {58.0} else {43.0}
+    let gate=(e.length*beat).to_u64()
+    let count=std.num.min(x.len()/2-start,if rise {gate} else if wash {168000u64} else if snare {28600u64} else {gate+2300})
+    let seed=72351+start*779+e.key*925
+    let detune=1.0+0.026*audio.rng_bipolar(mut seed)
+    let broad:[f32;2]=[0.0;2]
+    let mid:[f32;2]=[0.0;2]
+    let low:[f32;2]=[0.0;2]
+    let phase:f32=0.0
+    for k in 0..count {
+        let t=k.to_f32()/48000.0
+        let u=k.to_f32()/count.to_f32()
+        let edge=std.num.min(1.0f32,(count-k-1).to_f32()/800.0)
+        let env=std.num.min(1.0f32,t*3500.0)*edge*e.velocity
+        let tail=audio.fast_exp2(-t*decay)
+        let bend=audio.fast_exp2(-t*109.0)
+        phase+=((if e.key==37 {411.0} else {183.0})+174.0*bend)*detune/48000.0
+        let body=if snare {(0.49*sin01(phase)+0.19*sin01(phase*1.514)+0.12*sin01(phase*2.325))*audio.fast_exp2(-22.0*t)} else {0.0f32}
+        let shared=audio.rng_bipolar(mut seed)
+        for j in 0..2u64 {
+            let z=0.68*shared+0.43*audio.rng_bipolar(mut seed)
+            let f=if rise {0.04+0.81*u*u} else if snare {0.61} else {0.87}
+            broad[j]+=f*(z-broad[j])
+            mid[j]+=(if snare {0.25} else {0.57})*(broad[j]-mid[j])
+            low[j]+=0.069*(mid[j]-low[j])
+            let high=broad[j]-mid[j]
+            let signal:f32=0.0
+            if snare {
+                let delay=0.0007*j.to_f32()
+                let clap=if t<0.033 && e.key==38 {
+                    let pos=std.num.max(0.0f32,t-delay)/0.0109
+                    audio.fast_exp2(-4.1*(pos-pos.floor()))
+                } else {0.0f32}
+                signal=body+(mid[j]-low[j])*(0.82*tail+1.1*clap)+high*(0.83*tail+0.51*clap)
+                signal=sat_soft(signal*1.38)
+            } else if rise {
+                signal=(broad[j]-low[j])*u*u*(0.67+0.32*sin01((k.to_f64()/beat).to_f32()-0.25))
+            } else {
+                let a=t*detune*(1.0+0.002*j.to_f32())
+                let bell=sin01(a*4697.0+0.43*sin01(a*2369.0))*sin01(a*3247.0)
+                let metal=sin01(a*6917.0+0.39*sin01(a*5183.0))*sin01(a*1313.0)
+                signal=(1.44*high+0.214*(mid[j]-low[j])+0.083*bell+0.079*metal)*tail
+                if !wash && k>gate {signal*=audio.fast_exp2(-0.003*(k-gate).to_f32())}
+            }
+            let pan=if j==0 {1.0-e.pan} else {1.0+e.pan}
+            x[2*(start+k)+j]+=env*signal*pan.sqrt()
+        }
+    }
+}
+fn room_send(mut x:[f32],amount:f32,time:f32) {
+    let room=audio.HouseholderFdnReverb.new(time,19.0,0.47)
+    room.set_input_hpf_hz(385.0)
+    room.set_early_level(0.38)
+    for i in 0..x.len()/2 {
+        let (a,b)=room.step(x[2*i],x[2*i+1],false)
+        x[2*i]+=a*amount
+        x[2*i+1]+=b*amount
+    }
+}

@@ -1,0 +1,155 @@
+namespace overvoice
+
+// Sixteen spectral snapshots per source. Each contains 32 complex partials.
+// Decode on import, away from the audio thread.
+@export("ov_analyse")
+pub fn ov_analyse(mut bank:[f32],source:u32,length:u32,root:f32) {
+    if bank.len()<STORE || source>=3 || length==0 || length>ZONE.to_u32() { return }
+    let j=source.to_u64()
+    let hz=440.0*ratio(root-69.0)
+    for i in 0..16u64 {
+        let start=(length.to_u64()-1)*i/16
+        let out=SPECTRA+j*2048+i*64
+        for h in 0..32u64 {
+            let re:f32=0.0
+            let im:f32=0.0
+            let f=hz*(h+1).to_f32()/48000.0
+            for k in 0..2048u64 {
+                let x=bank[j*BANK+(start+k)%length.to_u64()]*(0.5-0.5*sine(k.to_f32()/2048.0+0.25))
+                re+=x*sine(f*k.to_f32()+0.25)
+                im+=x*sine(f*k.to_f32())
+            }
+            bank[out+h*2]=re/512.0
+            bank[out+h*2+1]=im/512.0
+        }
+    }
+}
+
+priv fn table(bank:[f32],o:u64,x:f32,size:u64) -> f32 {
+    let f=wrap(x)*size.to_f32()
+    let a=f.floor().to_u64()%size
+    mix(bank[o+a],bank[o+(a+1)%size],f-f.floor())
+}
+
+priv fn wave(phase:f32,step:f32,shape:f32,kind:u64,j:u64,bank:[f32]) -> f32 {
+    let t=wrap(phase)
+    if kind==1 {
+        let a=shape*15.0
+        let n=idx(a,14)
+        let o=TABLES+j*32768+n*2048
+        return mix(table(bank,o,t,2048),table(bank,o+2048,t,2048),a-n.to_f32())
+    }
+    if kind==2 {
+        let y=sine(t+shape*0.52*sine(2.0*t))
+        return mix(y,sine(t+0.26*sine(3.0*t)+0.09*sine(7.0*t)),shape)
+    }
+    if kind==3 { return sine(t+shape*sine(t*2.0+shape*sine(t*5.0))) }
+    let saw=2.0*t-1.0-audio.poly_blep(t,step)
+    let pulse=if t<0.5 {1.0} else {-1.0}
+    let square=pulse+audio.poly_blep(t,step)-audio.poly_blep(wrap(t+0.5),step)
+    let tri=4.0*(t-0.5).abs()-1.0
+    if shape<0.333333 { return mix(sine(t),tri,shape*3.0) }
+    if shape<0.666667 { return mix(tri,saw,shape*3.0-1.0) }
+    mix(saw,square,shape*3.0-2.0)
+}
+
+priv fn warp(t:f32,kind:u64,amount:f32,source:f32) -> f32 {
+    match kind {
+        1 => wrap(t*(1.0+7.0*amount))
+        2 => t+0.158*amount*sine(t)
+        3 => t+source*amount*0.5
+        4 => t+amount*sine(t*2.0)*0.43
+        5 => mix(t,(t*16.0).floor()/16.0,amount)
+        6 => mix(t,(t-0.5).abs()*2.0,amount)
+        _ => t
+    }
+}
+
+priv fn source_sample(mut v:Voice,j:u64,p:[f32],bank:[f32],phase:f32,step:f32,shape:f32,dt:f32) -> f32 {
+    let o=16+j*32
+    let mode=idx(p[o+1],4)
+    let kind=idx(p[o+29],3)
+    if mode==0 { return wave(phase,step,shape,kind,j,bank) }
+    let z=0u64
+    if mode==2 {
+        let distance:f32=200.0
+        for zone in 0..4u64 {
+            let d=(v.note.to_f32()-p[912+j*4+zone]).abs()
+            if p[900+j*4+zone]>0.0 && d<distance {distance=d;z=zone}
+        }
+    }
+    let len=idx(p[900+j*4+z],ZONE)
+    if len==0 { return 0.0 }
+    let off=j*BANK+z*ZONE
+    let root=p[912+j*4+z]
+    let hz=440.0*ratio(root-69.0)
+    let speed=step*48000.0/(hz*len.to_f32())
+    let start=clip(p[o+12])
+    let end=audio.clamp_f32(p[o+13],start+0.0001,1.0)
+    let a=audio.clamp_f32(p[o+14],start,end-0.0001)
+    let b=audio.clamp_f32(p[o+15],a+0.0001,end)
+    let loop_mode=idx(p[o+16],3)
+    let w=v.walk[j]
+    let reverse=p[o+28]>0.5
+    if mode==4 {
+        let position=wrap(shape+v.age*p[o+19])*15.0
+        let frame=idx(position,14)
+        let offset=SPECTRA+j*2048+frame*64
+        let f=position-frame.to_f32()
+        let sum:f32=0.0
+        for k in 0..32u64 {
+            let harmonic=(k+1).to_f32()
+            if harmonic*step>=0.47 { break }
+            let loc=offset+2*k
+            let angle=harmonic*phase*(1.0+p[o+18]*0.003*k.to_f32())
+            sum+=mix(bank[loc],bank[loc+64],f)*sine(angle+0.25)+mix(bank[loc+1],bank[loc+65],f)*sine(angle)
+        }
+        return sum
+    }
+    if mode==3 {
+        let grain=0.008+p[o+18]*0.24
+        let density=2+idx(p[o+20]*4.0,4)
+        let sum:f32=0.0
+        for q in 0..density {
+            let u=wrap(v.age/grain+q.to_f32()/density.to_f32())
+            let head=shape+(v.age-u*grain)*p[o+19]+0.08*sine((v.age/grain+q.to_f32()/density.to_f32()).floor()*0.371)*p[o+17]
+            let pos=start+wrap(head+u*grain*speed/dt)*(end-start)
+            sum+=table(bank,off,if reverse {1.0-pos} else {pos},len)*(1.0-sine(u+0.25))
+        }
+        return sum/density.to_f32()
+    }
+    let pos=start+w
+    v.walk[j]+=speed
+    if loop_mode==0 && pos>=end {return 0.0}
+    if loop_mode==3 && !v.held && pos>=end {return 0.0}
+    if loop_mode>0 && pos>=b && !(loop_mode==3 && !v.held) {
+        let u=(pos-b)/(b-a)
+        pos=if loop_mode==2 {a+(b-a)*(wrap(u*0.5)*2.0-1.0).abs()} else {a+wrap(u)*(b-a)}
+    }
+    let sample=table(bank,off,if reverse {1.0-pos} else {pos},len)
+    let fade=p[o+17]*(b-a)*0.5
+    if loop_mode==1 && fade>0.0 && pos>b-fade {
+        let u=pos-b+fade
+        let next=if reverse {1.0-a-u} else {a+u}
+        return mix(sample,table(bank,off,next,len),clip(u/fade))
+    }
+    sample
+}
+
+priv fn svf(mut f:Filter,input:f32,kind:u64,cut:f32,res:f32,drive:f32,sr:f32) -> f32 {
+    let x=sat(input*(1.0+drive*7.0))
+    let hz=24.0*audio.fast_exp2(9.6*clip(cut))
+    let g=audio.clamp_f32(hz/sr,0.00005,0.42)*3.14159265
+    let u=g*(1.0+g*g*(0.333333+g*g*0.2))
+    let r=2.0-1.94*clip(res)
+    let band=(f.a+u*(x-f.b))/(1.0+u*(u+r))
+    let low=f.b+u*band
+    f.a=2.0*band-f.a
+    f.b=2.0*low-f.b
+    let high=x-low-r*band
+    f.prev=mix(f.prev,low,clip(g))
+    match kind {
+        0=>low, 1=>high, 2=>band, 3=>high+low, 4=>low+high-r*band,
+        5=>f.prev, 6=>sat(low*2.5)-band*0.33, 7=>x+band*res*3.0, _=>x
+    }
+}

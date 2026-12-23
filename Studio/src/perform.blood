@@ -1,0 +1,140 @@
+namespace studio
+
+fn sin01(p:f32) -> f32 {audio.fast_sin01(p-p.floor())}
+fn sat_soft(x:f32) -> f32 {audio.tanh7(std.num.clamp(x,-3.0,3.0))}
+fn samples(folder:str) -> Vec<audio.Buffer> needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let result:Vec<audio.Buffer> = []
+    for file in ["pianoD2","pianoA#2","pianoF#3","pianoD4","pianoA#4","pianoF#5","snare","rim","ghost","hat","hat2","loose","ride","soft"] {
+        let path="$folder/$file.wav"
+        if std.sys.Fs.lstat(path)?.len>16000000 {fail error("Sample exceeds 16MB")}
+        let bytes=std.sys.Fs.read(path)?
+        let a=audio.decode_wav(bytes.view_of())?
+        if a.frames()<1000 || a.sample_rate!=44100 || !a.all_finite() {fail error("Use stereo 44.1 kHz samples")}
+        result.push(move a)
+    }
+    result
+}
+fn play_note(mut x:[f32],bank:Vec<audio.Buffer>,e:Event,track_id:u64,bpm:f64) {
+    let start=(e.at*2880000.0/bpm+0.5).to_u64()
+    let length=(e.length*2880000.0/bpm+0.5).to_u64()
+    let f=440.0*audio.fast_exp2((e.key.to_f32()-69.0)/12.0)
+    let zone=if track_id==0 {std.num.clamp((e.key+4-std.num.min(38u64,e.key+4))/8,0u64,5u64)}
+        else {match e.key {38=>6u64,37=>7u64,40=>8u64,42=>9u64,44=>10u64,46=>11u64,49=>12u64,_=>13u64}}
+    let root=38.0+8.0*zone.to_f32()
+    let speed=44100.0f32/48000.0*(if track_id==0 {audio.fast_exp2((e.key.to_f32()-root)/12.0)} else {1.0})
+    let sampled=track_id==0 || track_id>=6
+    let tail=match track_id {0=>9600u64,1=>7000u64,2=>7400u64,3=>3200u64,4=>600u64,5=>500u64,_=>2400u64}
+    let volumes:[f32;14]=[1.22,1.42,1.54,1.72,1.29,1.2,6.1,4.4,5.2,3.8,7.0,0.44,3.1,16.0]
+    let left=(1.0-e.pan).sqrt()*e.velocity
+    let right=(1.0+e.pan).sqrt()*e.velocity
+    let phase:f32=0.0
+    let noise=83216u64+e.key
+    let previous:f32=0.0
+    for k in 0..std.num.min(x.len()/2-start,length+tail) {
+        let t=k.to_f32()/48000.0
+        let edge=if k<length {1.0f32} else {audio.fast_exp2(-7.0*(k-length).to_f32()/tail.to_f32())}
+        let p=f*t
+        let l:f32=0.0
+        let r:f32=0.0
+        if sampled {
+            let sample=bank[zone]
+            let cursor=k.to_f32()*speed+(if zone>=6 && zone<12 {358.0} else {0.0})
+            let i=cursor.to_u64()
+            if i+1>=sample.frames() {break}
+            let u=cursor-i.to_f32()
+            let a=sample.samples[i*2]*(1.0-u)+sample.samples[i*2+2]*u
+            let b=sample.samples[i*2+1]*(1.0-u)+sample.samples[i*2+3]*u
+            let amp=volumes[zone]*std.num.min(1.0f32,k.to_f32()/24.0)
+            l=a*amp;r=b*amp
+            if track_id==0 {
+                let mid=(a+b)*0.5
+                previous+=0.091*(mid-previous)
+                let low=if e.key<48 {0.18f32} else {0.48f32}
+                let attack=(mid-previous)*0.94*audio.fast_exp2(-10.0*t)
+                l=(a-low*previous+attack)*amp
+                r=(b-low*previous+attack)*amp
+            } else if e.key==38 {
+                let z=audio.rng_bipolar(mut noise)
+                let snap=(z-previous*0.81)*audio.fast_exp2(-26.0*t)
+                previous=z
+                let hand=snap*(if k%641<332 && k<1810 {0.24} else {0.10})+0.19*sin01(t*194.0)*audio.fast_exp2(-23.0*t)
+                l+=hand;r+=hand
+            }
+        } else if track_id==1 {
+            let transient=audio.fast_exp2(-26.0*t)
+            let env=std.num.min(1.0f32,t*590.0)*audio.fast_exp2(-6.5*t)
+            let bright=0.23*transient*sin01(3.002*p)+0.043*sin01(2.0*p)
+            l=env*(0.29*sin01(p+bright)+0.14*sin01(2.002*p)+0.08*transient*sin01(5.005*p))
+            r=env*(0.29*sin01(p+bright)+0.14*sin01(1.998*p)+0.08*transient*sin01(4.995*p))
+        } else if track_id==4 {
+            let env=std.num.min(1.0f32,t*410.0)*(0.72+0.28*audio.fast_exp2(-9.0*t))
+            l=env*0.57*sat_soft(1.21*sin01(p)+0.57*sin01(2.0*p)+0.27*sin01(3.0*p)+0.117*sin01(4.0*p))
+            r=l
+        } else {
+            phase+=(55.0+108.0*audio.fast_exp2(-47.0*t)+670.0*audio.fast_exp2(-422.0*t))/48000.0
+            let tick=audio.rng_bipolar(mut noise)*audio.fast_exp2(-377.0*t)
+            let env=std.num.min(t*2800.0,1.0f32)*audio.fast_exp2(-8.0*t)
+            l=0.89*sat_soft((1.64*sin01(phase)+0.48*sin01(2.0*phase)+0.18*tick)*env)
+            r=l
+        }
+        x[2*(start+k)]+=l*edge*left
+        x[2*(start+k)+1]+=r*edge*right
+    }
+}
+fn process_lane(mut x:[f32],id:u64,bpm:f64) {
+    let beat=2880000.0/bpm
+    let delay=(beat*0.75).to_u64()
+    let peak:f32=0.0
+    let low:[f32;2]=[0.0;2]
+    for k in 0..x.len()/2 {
+        let b=k.to_f64()/beat
+        let drop=(b>=96.0 && b<160.0)||(b>=224.0 && b<288.0)
+        let pos=(b-b.floor()).to_f32()
+        let depth=if id==2 {0.85f32} else if id==4 {0.73f32} else if id==3 {0.4f32} else {0.38f32}
+        let volume=if drop && id<5 {1.0-depth*audio.fast_exp2(-5.4*pos)} else {1.0f32}
+        for j in 0..2u64 {
+            let i=2*k+j
+            if id<4 && k>=delay {
+                let tap=x[(k-delay)*2+1-j]
+                low[j]+=0.28*(tap-low[j])
+                x[i]+=low[j]*(if id==0 {0.10} else if id==1 || id==3 {0.24} else {0.075})
+                x[i]+=0.082*x[(k-1371-j*171)*2+1-j]+0.047*x[(k-2429-j*381)*2+1-j]
+            }
+            x[i]*=volume
+            peak=std.num.max(peak,x[i].abs())
+        }
+    }
+    let trim=if peak>0.94 {0.94/peak} else {1.0f32}
+    for i in 0..x.len() {x[i]*=trim}
+}
+fn perform(dir:str,folder:str,c:Chart) needs {std.sys.Fs} fails {audio.Error,std.sys.IoError} {
+    let rendered=midi(c)?
+    std.sys.Fs.write("$dir/song.mid",rendered)?
+    let frames=(c.bars.to_f64()*11520000.0/c.bpm).to_u64()+96000
+    if frames>14400000 {fail error("Limit the song to five minutes")}
+    let sampled=false
+    for part in c.tracks {
+        match part.instrument {.Grand | .Snare | .Hats | .Ride=>sampled=true,_=>{}}
+    }
+    let bank:Vec<audio.Buffer> = if sampled {samples(folder)?} else {[]}
+    for id in 0..c.tracks.len() {
+        if render_instrument(dir,id,c,frames)? {continue}
+        let out=audio.Buffer.silent(48000,frames)
+        for e in c.tracks[id].notes {
+            match c.tracks[id].instrument {
+                .Felt=>strings(mut out.samples,e,2880000.0/c.bpm),
+                .Crack | .Alloy | .Wash=>metal(mut out.samples,e,2880000.0/c.bpm,c.tracks[id].instrument),
+                .Grand | .Tines | .Sub | .Kick | .Snare | .Hats | .Ride=>play_note(mut out.samples,bank,e,id,c.bpm),
+                .Mist | .Reed | .Opal=>fail error("Synth route was bypassed"),
+            }
+        }
+        match c.tracks[id].instrument {
+            .Felt=>room_send(mut out.samples,0.29,1.66),
+            .Crack=>room_send(mut out.samples,0.24,0.64),
+            .Alloy | .Wash=>room_send(mut out.samples,0.16,0.64),
+            _=>{},
+        }
+        process_lane(mut out.samples,id,c.bpm)
+        write_print("$dir/lane$id.wav",out)?
+    }
+}
